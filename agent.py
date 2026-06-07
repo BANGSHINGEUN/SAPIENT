@@ -164,7 +164,8 @@ class Agent(object):
         action_type = (action_batch<(env.user_length + env.item_length)).long().squeeze()
         policy_logits = self.policy(state_emb_batch)
         loss_policy = self.cross_entropy_loss(policy_logits, action_type)
-        loss = (torch.FloatTensor(is_weights).to(self.device) * self.loss_func(q_eval, q_target)).mean() + loss_policy
+        q_loss = (torch.FloatTensor(is_weights).to(self.device) * self.loss_func(q_eval, q_target)).mean()
+        loss = q_loss + loss_policy
         self.optimizer.zero_grad()
         loss.backward()
         for param in self.policy_net.parameters():
@@ -172,7 +173,11 @@ class Agent(object):
         for param in self.policy.parameters():
             param.grad.data.clamp_(-1, 1)
         self.optimizer.step()
-        return loss.data
+        return {
+            'loss': loss.detach().cpu().item(),
+            'q_loss': q_loss.detach().cpu().item(),
+            'policy_loss': loss_policy.detach().cpu().item()
+        }
     
     def save_model(self, data_name, filename, epoch_user):
         model_file = TMP_DIR[data_name] + '/RL-agent/' + filename + '-epoch-{}.tar'.format(epoch_user)

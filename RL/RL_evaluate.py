@@ -7,6 +7,7 @@ import math
 from collections import namedtuple
 from utils import *
 from RL.env_multi_choice_question import MultiChoiceRecommendEnv
+from wandb_utils import wandb_log
 from tqdm import tqdm
 EnvDict = {
         LAST_FM_STAR: MultiChoiceRecommendEnv,
@@ -15,7 +16,7 @@ EnvDict = {
         MOVIE:MultiChoiceRecommendEnv
     }
 
-def dqn_evaluate(args, kg, dataset, agent, filename, i_episode):
+def dqn_evaluate(args, kg, dataset, agent, filename, i_episode, wandb_run=None, wandb_step=None):
     test_env = EnvDict[args.data_name](kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
                                        cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num, mode='test', entropy_way=args.entropy_method,
                                        fm_epoch=args.fm_epoch)
@@ -123,6 +124,15 @@ def dqn_evaluate(args, kg, dataset, agent, filename, i_episode):
     print('save test evaluate successfully!')
 
     print('SR5:{}, SR10:{}, SR15:{}, AvgT:{}, Rank:{}, reward:{}'.format(SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean, reward_mean))
+    wandb_log(wandb_run, {
+        'eval/sr5': SR5_mean,
+        'eval/sr10': SR10_mean,
+        'eval/sr15': SR15_mean,
+        'eval/avg_turn': AvgT_mean,
+        'eval/rank': Rank_mean,
+        'eval/reward': reward_mean,
+        'eval/test_size': test_size
+    }, step=wandb_step if wandb_step is not None else i_episode)
     PATH = TMP_DIR[args.data_name] + '/RL-log-merge/' + test_filename + '.txt'
     with open(PATH, 'a') as f:
         f.write('Training epocch:{}\n'.format(i_episode))
@@ -134,4 +144,3 @@ def dqn_evaluate(args, kg, dataset, agent, filename, i_episode):
         f.write('{}\t{}\t{}\t{}\t{}\n'.format(i_episode, SR15_mean, AvgT_mean, Rank_mean, reward_mean))
 
     return SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean
-

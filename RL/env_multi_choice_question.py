@@ -3,6 +3,7 @@ import json
 import numpy as np
 import os
 import random
+import time
 from utils import *
 from torch import nn
 import ipdb
@@ -101,6 +102,34 @@ class MultiChoiceRecommendEnv(object):
         self.rej_large_fea = [] 
         self.asked_large_fea = [] 
         self.ask_large_fea_num = ask_large_fea_num 
+        self.profile_enabled = False
+        self.profile_stats = {}
+        self.profile_counts = {}
+
+    def set_profile_enabled(self, enabled):
+        self.profile_enabled = enabled
+
+    def reset_profile_stats(self):
+        self.profile_stats = {}
+        self.profile_counts = {}
+
+    def get_profile_stats(self):
+        metrics = {}
+        for key, total in self.profile_stats.items():
+            count = self.profile_counts.get(key, 0)
+            metrics[key] = total
+            metrics[key.replace('_total_sec', '_count')] = count
+            metrics[key.replace('_total_sec', '_avg_sec')] = total / count if count else 0.0
+        return metrics
+
+    def _profile_start(self):
+        return time.perf_counter() if self.profile_enabled else None
+
+    def _profile_add(self, key, start):
+        if start is None:
+            return
+        self.profile_stats[key] = self.profile_stats.get(key, 0.0) + time.perf_counter() - start
+        self.profile_counts[key] = self.profile_counts.get(key, 0) + 1
 
     def __load_rl_data__(self, data_name, mode):
         if mode == 'train':
@@ -387,6 +416,7 @@ class MultiChoiceRecommendEnv(object):
         return self._get_state(), self._get_cand(), self._get_action_space()
 
     def _get_cand(self):
+        profile_start = self._profile_start()
         if self.random_sample_feature:
             cand_feature = self._map_to_all_id(random.sample(self.reachable_feature, min(len(self.reachable_feature),self.cand_num)),'feature')
         else:
@@ -397,13 +427,18 @@ class MultiChoiceRecommendEnv(object):
             cand_item = self._map_to_all_id(self.cand_items[:self.cand_item_num],'item')
         #cand = cand_feature + cand_item
         #return cand
-        return (cand_feature,  cand_item)
+        cand = (cand_feature,  cand_item)
+        self._profile_add('profile/env_get_cand_total_sec', profile_start)
+        return cand
     
     def _get_action_space(self):
+        profile_start = self._profile_start()
         action_space = [self._map_to_all_id(self.reachable_feature,'feature'), self._map_to_all_id(self.cand_items,'item')]
+        self._profile_add('profile/env_get_action_space_total_sec', profile_start)
         return action_space
 
     def _get_state(self):
+        profile_start = self._profile_start()
         if self.data_name in ['YELP_STAR']:
             self_cand_items = self.cand_items[:5000]
             set_cand_items = set(self_cand_items)
@@ -453,6 +488,7 @@ class MultiChoiceRecommendEnv(object):
                  'special_acc_feature':[x + self.user_length + self.item_length for x in self.user_special_acc_feature],
                  'special_rej_feature':[x + self.user_length + self.item_length for x in self.user_special_rej_feature]
                  }
+        self._profile_add('profile/env_get_state_total_sec', profile_start)
         return state
     
     def step(self, action, sorted_actions, embed=None):  
@@ -567,6 +603,7 @@ class MultiChoiceRecommendEnv(object):
 
 
     def _updata_reachable_feature(self):
+        profile_start = self._profile_start()
         next_reachable_feature = []
         reachable_item_feature_pair = {}
         for cand in self.cand_items:
@@ -587,8 +624,10 @@ class MultiChoiceRecommendEnv(object):
             next_reachable_feature = list(set(next_reachable_feature))
         self.reachable_feature = list(set(next_reachable_feature) - set(self.user_acc_feature) - set(self.user_rej_feature))
         self.item_feature_pair = reachable_item_feature_pair
+        self._profile_add('profile/env_update_reachable_feature_total_sec', profile_start)
 
     def _feature_score(self):
+        profile_start = self._profile_start()
         
         reach_fea_score = []
         if self.fea_score=="entropy":
@@ -611,10 +650,12 @@ class MultiChoiceRecommendEnv(object):
                     score -= self.sigmoid([np.inner(rej_embed[i], fea_embed)])
                 reach_fea_score.append(score)
             
+        self._profile_add('profile/env_feature_score_total_sec', profile_start)
         return reach_fea_score
 
 
     def _item_score(self):
+        profile_start = self._profile_start()
         cand_item_score = []
         for item_id in self.cand_items:
             item_embed = self.ui_embeds[self.user_length + item_id]
@@ -639,6 +680,7 @@ class MultiChoiceRecommendEnv(object):
                     if i in range(len(self.user_special_rej_feature)):
                         score -= self.sigmoid([np.inner(unprefer_embed[i], item_embed)])[0]
             cand_item_score.append(score)
+        self._profile_add('profile/env_item_score_total_sec', profile_start)
         return cand_item_score
 
 
@@ -673,6 +715,7 @@ class MultiChoiceRecommendEnv(object):
         return reward, done, acc_rej
 
     def _update_cand_items(self, asked_feature, acc_rej):
+        profile_start = self._profile_start()
         acc_item=[]
         rej_item=[]
         for fea in asked_feature:
@@ -693,6 +736,7 @@ class MultiChoiceRecommendEnv(object):
         item_score_tuple = list(zip(self.cand_items, cand_item_score))
         sort_tuple = sorted(item_score_tuple, key=lambda x: x[1], reverse=True)
         self.cand_items, self.cand_item_score = zip(*sort_tuple)
+        self._profile_add('profile/env_update_cand_items_total_sec', profile_start)
     
     def _recommend_update(self, recom_items):
         print('-->action: recommend items')
@@ -727,6 +771,7 @@ class MultiChoiceRecommendEnv(object):
         return reward, done
 
     def _update_feature_entropy(self):
+        profile_start = self._profile_start()
         if self.ent_way == 'entropy':
             cand_items_fea_list = []
             for item_id in self.cand_items:
@@ -766,6 +811,7 @@ class MultiChoiceRecommendEnv(object):
                 else:
                     ent = (- p1 * np.log2(p1) - p2 * np.log2(p2))
                     self.attr_ent[fea_id] = ent
+        self._profile_add('profile/env_update_feature_entropy_total_sec', profile_start)
 
     def sigmoid(self, x_list):
         x_np = np.array(x_list)
@@ -786,4 +832,3 @@ class MultiChoiceRecommendEnv(object):
         elif x >= self.user_length:
             x -= self.user_length
         return x
-

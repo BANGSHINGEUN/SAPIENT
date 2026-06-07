@@ -22,6 +22,7 @@ from multi_interest import GraphEncoder
 import time
 import warnings
 from construct_graph import get_graph
+from wandb_utils import add_wandb_args, finish_wandb, init_wandb
 warnings.filterwarnings("ignore")
 EnvDict = {
     LAST_FM_STAR: MultiChoiceRecommendEnv,
@@ -39,7 +40,7 @@ FeatureDict = {
 }
 
 
-def evaluate(args, kg, dataset, filename):
+def evaluate(args, kg, dataset, filename, wandb_run=None):
     test_env = EnvDict[args.data_name](kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
                                        cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num, mode='test', entropy_way=args.entropy_method,
                                        fm_epoch=args.fm_epoch)
@@ -53,7 +54,7 @@ def evaluate(args, kg, dataset, filename):
         hidden_size=args.hidden, gcn_net=gcn_net, learning_rate=args.learning_rate, l2_norm=args.l2_norm, PADDING_ID=embed.size(0)-1)
     print('Staring loading rl model in epoch {}'.format(args.load_rl_epoch))
     agent.load_model(data_name=args.data_name, filename=filename, epoch_user=args.load_rl_epoch)
-    SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean = dqn_evaluate(args, kg, dataset, agent, filename, 0)
+    SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean = dqn_evaluate(args, kg, dataset, agent, filename, 0, wandb_run=wandb_run, wandb_step=args.load_rl_epoch)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -85,6 +86,7 @@ def main():
     parser.add_argument('--embed', type=str, default='transe', help='pretrained embeddings')
     parser.add_argument('--seq', type=str, default='transformer', choices=['rnn', 'transformer', 'mean'], help='sequential learning method')
     parser.add_argument('--gcn', action='store_false', help='use GCN or not')
+    add_wandb_args(parser)
     args = parser.parse_args()
     os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
     args.device = torch.device('cuda') if torch.cuda.is_available() else 'cpu'
@@ -103,7 +105,11 @@ def main():
     args.attr_num = feature_length
     dataset = load_dataset(args.data_name)
     filename = 'train-data-{}'.format(args.data_name)
-    evaluate(args, kg, dataset, filename)
+    wandb_run = init_wandb(args, job_type='evaluate')
+    try:
+        evaluate(args, kg, dataset, filename, wandb_run=wandb_run)
+    finally:
+        finish_wandb(wandb_run)
 
 if __name__ == '__main__':
     main()
