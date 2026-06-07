@@ -29,7 +29,7 @@ def init_wandb(args, job_type):
     if api_key and mode == 'online':
         wandb.login(key=api_key)
 
-    config = vars(args).copy()
+    config = vars(args).copy() 
     if 'device' in config:
         config['device'] = str(config['device'])
 
