@@ -9,6 +9,9 @@ venv/
 env/
 ENV/
 
+
+data/yelp_star/yelp_dataset/
+
 # Local environment files
 .env
 .env.*

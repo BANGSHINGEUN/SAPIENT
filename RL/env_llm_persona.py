@@ -1,0 +1,304 @@
+"""Evaluation-only env that swaps SAPIENT's oracle for an LLM persona simulator.
+
+``LLMPersonaRecommendEnv`` subclasses ``MultiChoiceRecommendEnv`` and overrides
+only the accept/reject/uncertain decision points, delegating them to an injected
+``LLMPersonaSimulator``. The hidden ``target_item`` / ``feature_groundtrue`` are
+still computed by the parent (for metrics only) but never reach the LLM.
+
+The original env, training loop and baseline evaluation are untouched.
+"""
+
+from RL.env_multi_choice_question import MultiChoiceRecommendEnv
+
+
+class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
+    def __init__(self, *args, user_sim=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.user_sim = user_sim
+        self.user_neutral_feature = []
+        # cumulative Rule-vs-LLM divergence metrics across the whole eval run
+        self.metrics = {
+            "feature_total": 0,
+            "feature_disagree": 0,   # rule-accept XOR llm-accept
+            "feature_uncertain": 0,
+            "rec_total": 0,
+            "rec_disagree": 0,       # rule-hit XOR persona-accept
+            "accept_event_total": 0,  # rec events where persona accepted something
+            "nontarget_accept": 0,    # ... and the accepted item is NOT a target
+            "target_present_total": 0,  # rec events where a target was in the list
+            "target_reject": 0,         # ... yet persona accepted no target
+        }
+
+    # -- episode lifecycle: build persona right after the parent reset --
+    def _after_reset(self):
+        self.user_neutral_feature = []
+        if self.user_sim is not None and self.user_acc_feature:
+            p0 = self.user_acc_feature[0]
+            self.user_sim.ensure_persona(self.kg, self.user_id, p0)
+
+    def reset(self, embed=None):
+        self.user_neutral_feature = []  # cleared *before* parent calls overrides
+        out = super().reset(embed)
+        self._after_reset()
+        return out
+
+    def reset_by_user_id_and_state(self, user_id, acc_feature, current_target_item, embed=None):
+        self.user_neutral_feature = []
+        out = super().reset_by_user_id_and_state(user_id, acc_feature, current_target_item, embed)
+        self._after_reset()
+        return out
+
+    def reset_by_user_id(self, user_id, embed=None):
+        self.user_neutral_feature = []
+        out = super().reset_by_user_id(user_id, embed)
+        self._after_reset()
+        return out
+
+    # -- feature questions: LLM decides accept/reject/uncertain ---------
+    def _ask_update(self, asked_features):
+        if self.user_sim is None:
+            return super()._ask_update(asked_features)
+
+        done = 0
+        reward = 0
+        acc_rej = False
+        self.conver_his[self.cur_conver_step] = self.history_dict['ask_fail']
+
+        resp = self.user_sim.respond_ask(asked_features)
+        accepted = set(resp["accepted_ids"])
+        rejected = set(resp["rejected_ids"])
+        uncertain = set(resp["uncertain_ids"])
+
+        for f in asked_features:
+            rule_accept = f in self.feature_groundtrue
+            llm_accept = f in accepted
+            self.metrics["feature_total"] += 1
+            if f in uncertain:
+                self.metrics["feature_uncertain"] += 1
+            if rule_accept != llm_accept:
+                self.metrics["feature_disagree"] += 1
+
+        for f in asked_features:
+            if f in accepted:
+                acc_rej = True
+                self.user_acc_feature.append(f)
+                self.cur_node_set.append(f)
+                reward += self.reward_dict['ask_suc']
+                self.conver_his[self.cur_conver_step] = self.history_dict['ask_suc']
+                if self.classify and f not in self.kg.G['user'][self.user_id]['acc']:
+                    self.user_special_acc_feature.append(f)
+            elif f in rejected:
+                if self.classify and f in self.kg.G['user'][self.user_id]['acc']:
+                    self.user_special_rej_feature.append(f)
+                self.user_rej_feature.append(f)
+                reward += self.reward_dict['ask_fail']
+            else:  # uncertain / neutral: do not touch P+ or P-, no candidate prune
+                self.user_neutral_feature.append(f)
+
+        if self.cand_items == []:
+            done = 1
+            reward = self.reward_dict['cand_none']
+        return reward, done, acc_rej
+
+    # -- candidate prune follows accepted features, not groundtruth -----
+    def _update_cand_items(self, asked_feature, acc_rej):
+        if self.user_sim is None:
+            return super()._update_cand_items(asked_feature, acc_rej)
+
+        acc_item = []
+        rej_item = []
+        accepted_set = set(self.user_acc_feature)
+        for fea in asked_feature:
+            if fea in accepted_set:  # was: `in self.feature_groundtrue`
+                print('=== ask acc {}: update cand_items'.format(fea))
+                feature_items = self.kg.G['feature'][fea]['belong_to']
+                cand_items = set(self.cand_items) & set(feature_items)
+                acc_item += list(cand_items)
+        if len(acc_item) == 0:
+            cand_items = list(set(self.cand_items) - (set(self.cand_items) & set(rej_item)))
+        else:
+            cand_items = list(set(acc_item) - (set(acc_item) & set(rej_item)))
+        if len(cand_items) != 0:
+            self.cand_items = cand_items
+        cand_item_score = self._item_score()
+        item_score_tuple = list(zip(self.cand_items, cand_item_score))
+        sort_tuple = sorted(item_score_tuple, key=lambda x: x[1], reverse=True)
+        self.cand_items, self.cand_item_score = zip(*sort_tuple)
+
+    # -- neutral features should not be re-asked ------------------------
+    def _updata_reachable_feature(self):
+        super()._updata_reachable_feature()
+        if self.user_neutral_feature:
+            neutral = set(self.user_neutral_feature)
+            self.reachable_feature = [f for f in self.reachable_feature if f not in neutral]
+
+    # -- recommendation: persona decides; rule hit tracked for metrics --
+    def _recommend_update(self, recom_items):
+        if self.user_sim is None:
+            return super()._recommend_update(recom_items)
+
+        print('-->action: recommend items')
+        self.cand_items = list(self.cand_items)
+        self.cand_item_score = list(self.cand_item_score)
+
+        target_set = set(self.target_item)
+        rule_hit = any(i in recom_items for i in self.target_item)
+        target_in_list = bool(target_set & set(recom_items))
+
+        resp = self.user_sim.respond_rec(recom_items)
+        accepted = [i for i in resp["accepted_ids"] if i in recom_items]
+        success = len(accepted) > 0
+
+        # --- metrics ---
+        self.metrics["rec_total"] += 1
+        if rule_hit != success:
+            self.metrics["rec_disagree"] += 1
+        if success:
+            self.metrics["accept_event_total"] += 1
+            if accepted[0] not in target_set:
+                self.metrics["nontarget_accept"] += 1
+        if target_in_list:
+            self.metrics["target_present_total"] += 1
+            if not (set(accepted) & target_set):
+                self.metrics["target_reject"] += 1
+
+        if success:
+            acc_item = accepted[0]
+            reward = self.reward_dict['rec_suc']
+            self.conver_his[self.cur_conver_step] = self.history_dict['rec_scu']
+            tmp_score = []
+            for item in recom_items:
+                idx = self.cand_items.index(item)
+                tmp_score.append(self.cand_item_score[idx])
+            self.cand_items = recom_items
+            self.cand_item_score = tmp_score
+            done = recom_items.index(acc_item) + 1
+        else:
+            reward = self.reward_dict['rec_fail']
+            self.conver_his[self.cur_conver_step] = self.history_dict['rec_fail']
+            if len(self.cand_items) > self.rec_num:
+                for item in recom_items:
+                    del self.item_feature_pair[item]
+                    idx = self.cand_items.index(item)
+                    self.cand_items.pop(idx)
+                    self.cand_item_score.pop(idx)
+            done = 0
+        return reward, done
+
+    # -- step copied verbatim from parent; ONLY the large-feature gate --
+    #    is rerouted through the persona simulator.
+    def step(self, action, sorted_actions, embed=None):
+        if embed is not None:
+            self.ui_embeds = embed[:self.user_length + self.item_length]
+            self.feature_emb = embed[self.user_length + self.item_length:]
+
+        done = 0
+        print('---------------step:{}-------------'.format(self.cur_conver_step))
+
+        if self.cur_conver_step == self.max_turn:
+            reward = self.reward_dict['until_T']
+            self.conver_his[self.cur_conver_step - 1] = self.history_dict['until_T']
+            print('--> Maximum number of turns reached !')
+            done = 1
+        elif len(self.acc_large_fea) == 0 and self.data_name != 'MOVIE':
+            reward = 0
+            self.conver_his[self.cur_conver_step] = self.history_dict['ask_large_fail']
+            score = {}
+            large_small = {}
+            for i in range(len(sorted_actions)):
+                act = sorted_actions[i]
+                if act < self.user_length + self.item_length:
+                    continue
+                small_fea = self._map_to_old_id(act)
+                large = self.small_feature_to_large[small_fea]
+                if large in score:
+                    score[large] += 1 / (i + 1)
+                    large_small[large].append(small_fea)
+                else:
+                    score[large] = 0.0
+                    large_small[large] = []
+                    score[large] += 1 / (i + 1)
+                    large_small[large].append(small_fea)
+            for large_score in sorted(score.items(), key=lambda x: -x[1])[:self.ask_large_fea_num]:
+                large = large_score[0]
+                if large not in self.asked_large_fea:
+                    self.asked_large_fea.append(large)
+                    # >>> only change vs. parent: persona judges the broad category
+                    if self.user_sim is not None:
+                        accept_large = self.user_sim.respond_ask_large(large, large_small[large])["accepted"]
+                    else:
+                        accept_large = large in self.large_feature_groundtrue
+                    # <<<
+                    if accept_large:
+                        reward += self.reward_dict['ask_large_suc']
+                        self.conver_his[self.cur_conver_step] = self.history_dict['ask_large_suc']
+                        self.acc_large_fea.append(large)
+                    else:
+                        reward += self.reward_dict['ask_large_fail']
+                        self.rej_large_fea.append(large)
+            if self.classify:
+                for fea in self.kg.G['user'][self.user_id]['acc']:
+                    if self.small_feature_to_large[fea] in self.rej_large_fea:
+                        self.user_special_rej_feature.append(fea)
+            cand_items = []
+            for item in self.cand_items:
+                smalls = self.kg.G['item'][item]['belong_to']
+                larges = set([self.small_feature_to_large[x] for x in smalls])
+                if larges & set(self.acc_large_fea) != set():
+                    cand_items.append(item)
+            if len(cand_items) != 0:
+                self.cand_items = cand_items
+            cand_item_score = self._item_score()
+            item_score_tuple = list(zip(self.cand_items, cand_item_score))
+            sort_tuple = sorted(item_score_tuple, key=lambda x: x[1], reverse=True)
+            self.cand_items, self.cand_item_score = zip(*sort_tuple)
+        elif action >= self.user_length + self.item_length:
+            asked_feature = []
+            for i in range(len(sorted_actions)):
+                act = sorted_actions[i]
+                if act < self.user_length + self.item_length:
+                    continue
+                else:
+                    asked_feature.append(self._map_to_old_id(act))
+            asked_feature = asked_feature[:self.cand_num]
+            reward, done, acc_rej = self._ask_update(asked_feature)
+            self._update_cand_items(asked_feature, acc_rej)
+        else:
+            recom_items = []
+            recom_items_gnn_id = []
+            for act in sorted_actions:
+                if act < self.user_length + self.item_length:
+                    recom_items_gnn_id.append(act)
+                    recom_items.append(self._map_to_old_id(act))
+                    if len(recom_items) == self.rec_num:
+                        break
+            reward, done = self._recommend_update(recom_items)
+            if reward > 0:
+                print('-->Recommend successfully!')
+            else:
+                self.rej_item += recom_items_gnn_id
+                print('-->Recommend fail !')
+
+        self._updata_reachable_feature()
+
+        print('reachable_feature num: {}'.format(len(self.reachable_feature)))
+        print('cand_item num: {}'.format(len(self.cand_items)))
+
+        self._update_feature_entropy()
+        if len(self.reachable_feature) != 0:
+            reach_fea_score = self._feature_score()
+
+            max_ind_list = []
+            for k in range(self.cand_num):
+                max_score = max(reach_fea_score)
+                max_ind = reach_fea_score.index(max_score)
+                reach_fea_score[max_ind] = 0
+                if max_ind in max_ind_list:
+                    break
+                max_ind_list.append(max_ind)
+            max_fea_id = [self.reachable_feature[i] for i in max_ind_list]
+            [self.reachable_feature.remove(v) for v in max_fea_id]
+            [self.reachable_feature.insert(0, v) for v in max_fea_id[::-1]]
+
+        self.cur_conver_step += 1
+        return self._get_state(), self._get_cand(), self._get_action_space()
