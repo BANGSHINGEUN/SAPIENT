@@ -131,6 +131,13 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
         if self.user_neutral_feature:
             neutral = set(self.user_neutral_feature)
             self.reachable_feature = [f for f in self.reachable_feature if f not in neutral]
+            # keep neutral features out of the item-feature graph too, otherwise
+            # _get_state() looks them up in `idx` (built from cur_node +
+            # reachable_feature only) and raises KeyError.
+            for item in self.item_feature_pair:
+                self.item_feature_pair[item] = [
+                    f for f in self.item_feature_pair[item] if f not in neutral
+                ]
 
     # -- recommendation: persona decides; rule hit tracked for metrics --
     def _recommend_update(self, recom_items):
@@ -301,4 +308,4 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
             [self.reachable_feature.insert(0, v) for v in max_fea_id[::-1]]
 
         self.cur_conver_step += 1
-        return self._get_state(), self._get_cand(), self._get_action_space()
+        return self._get_state(), self._get_cand(), self._get_action_space(), reward, done

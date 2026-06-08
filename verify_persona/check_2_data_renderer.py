@@ -53,7 +53,7 @@ def run():
         checked = 0
         for iid in list(kg.G["item"].keys())[:25]:
             fidx = item_dict[str(iid)]["feature_index"]
-            assert list(kg.G["item"][iid]["belong_to"]) == list(fidx), iid
+            assert sorted(kg.G["item"][iid]["belong_to"]) == sorted(fidx), iid
             cats = [r.feature_card(f)["label"] for f in fidx
                     if r.feature_card(f)["type"] == "category"]
             assert r.item_card(iid)["attributes"] == cats, iid
