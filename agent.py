@@ -39,6 +39,8 @@ class Agent(object):
         self.target_net.load_state_dict(self.policy_net.state_dict())
         self.target_net.eval()
         self.optimizer = optim.Adam(chain(self.policy_net.parameters(),self.gcn_net.parameters(),self.policy.parameters()), lr=learning_rate, weight_decay = l2_norm)
+        self.optimizer_q_network = optim.Adam(chain(self.policy_net.parameters(),self.gcn_net.parameters()), lr=learning_rate, weight_decay = l2_norm)
+        self.optimizer_policy_network = optim.Adam(chain(self.policy.parameters(),self.gcn_net.parameters()), lr=learning_rate, weight_decay = l2_norm)
         self.memory = memory
         self.loss_func = nn.MSELoss()
         self.cross_entropy_loss = nn.CrossEntropyLoss()
@@ -126,6 +128,81 @@ class Agent(object):
     def update_target_model(self):
         for target_param, param in zip(self.target_net.parameters(), self.policy_net.parameters()):
             target_param.data.copy_(self.tau * param.data + target_param.data * (1.0 - self.tau))
+            
+            
+    def optimize_q_network(self, BATCH_SIZE, GAMMA):
+        if len(self.memory) < BATCH_SIZE:
+            return
+        self.update_target_model()
+        
+        idxs, transitions, is_weights = self.memory.sample(BATCH_SIZE)
+        batch = Transition(*zip(*transitions))
+        state_emb_batch = self.gcn_net(list(batch.state))
+        action_batch = torch.stack(batch.action).detach().cpu()
+        action_batch = torch.LongTensor(np.array(action_batch).astype(int).reshape(-1, 1)).to(self.device) #[N*1]
+        action_emb_batch = self.gcn_net.embedding(action_batch)
+        reward_batch = torch.stack(batch.reward).detach().cpu()
+        reward_batch = torch.FloatTensor(np.array(reward_batch).astype(float).reshape(-1, 1)).to(self.device)
+        non_final_mask = torch.tensor(tuple(map(lambda s: s is not None,
+                                                batch.next_state)), device=self.device, dtype=torch.uint8)
+        n_states = []
+        n_cands = []
+        for s, c in zip(batch.next_state, batch.next_cand):
+            if s is not None:
+                n_states.append(s)
+                n_cands.append(c[0]+c[1])
+        next_state_emb_batch = self.gcn_net(n_states)
+        next_cand_batch = self.padding(n_cands)
+        next_cand_emb_batch = self.gcn_net.embedding(next_cand_batch)
+        q_eval = self.policy_net(state_emb_batch, action_emb_batch, choose_action=False)  
+        best_actions = torch.gather(input=next_cand_batch, dim=1, index=self.policy_net(next_state_emb_batch,next_cand_emb_batch,Op=True).argmax(dim=1).view(len(n_states),1).to(self.device))
+        best_actions_emb = self.gcn_net.embedding(best_actions)
+        q_target = torch.zeros((BATCH_SIZE,1), device=self.device)
+        q_target[non_final_mask] = self.target_net(next_state_emb_batch,best_actions_emb,choose_action=False).detach()
+        q_target = reward_batch + GAMMA * q_target
+        errors = (q_eval - q_target).detach().cpu().squeeze().tolist()
+        self.memory.update(idxs, errors)
+        loss = (torch.FloatTensor(is_weights).to(self.device) * self.loss_func(q_eval, q_target)).mean()
+        self.optimizer_q_network.zero_grad()
+        loss.backward()
+        for param in self.policy_net.parameters():
+            param.grad.data.clamp_(-1, 1)
+        self.optimizer_q_network.step()
+        return loss.data
+        
+    def optimize_policy_network(self, BATCH_SIZE, total_buffer):
+        if len(total_buffer) < 1:
+            return
+        buffer = total_buffer.sample()
+        keys = buffer.keys()
+        sorted_traj_idx = sorted(buffer.keys(), key = lambda x: buffer[x][1])
+        sorted_traj_idx = sorted(sorted_traj_idx, key = lambda x: -buffer[x][2])
+        traj_likelihood = {}
+        batched_states = []
+        batched_action_types = []
+        traj_length_list = []
+        for idx in sorted_traj_idx:
+            traj_length = buffer[idx][1]
+            traj_length_list.append(traj_length)
+            batched_states.extend([x[0] for x in buffer[idx][0]])
+            batched_action_types.extend([x[1] for x in buffer[idx][0]])
+        state_embs = self.gcn_net(batched_states)
+        action_types = torch.LongTensor(batched_action_types).to(self.device)
+        temp = torch.split(torch.log(torch.gather(self.policy(state_embs).softmax(dim=-1), 1, action_types.unsqueeze(1))), traj_length_list)
+        for idx, log_likelihood in enumerate(temp):
+            traj_likelihood[sorted_traj_idx[idx]] = torch.exp(torch.sum(log_likelihood)).squeeze()
+        loss = 1.0
+        for i in range(len(sorted_traj_idx)):
+            idx = sorted_traj_idx[i]
+            loss *= traj_likelihood[idx]
+            loss /= torch.sum(torch.stack([traj_likelihood[sorted_traj_idx[j]] for j in range(i,len(sorted_traj_idx))]))
+        total_loss = -torch.log(loss)
+        self.optimizer_policy_network.zero_grad()
+        total_loss.backward()
+        for param in self.policy.parameters():
+            param.grad.data.clamp_(-1, 1)
+        self.optimizer_policy_network.step()
+        return total_loss.data
 
     def optimize_model(self, BATCH_SIZE, GAMMA, env):
         if len(self.memory) < BATCH_SIZE:
@@ -164,8 +241,7 @@ class Agent(object):
         action_type = (action_batch<(env.user_length + env.item_length)).long().squeeze()
         policy_logits = self.policy(state_emb_batch)
         loss_policy = self.cross_entropy_loss(policy_logits, action_type)
-        q_loss = (torch.FloatTensor(is_weights).to(self.device) * self.loss_func(q_eval, q_target)).mean()
-        loss = q_loss + loss_policy
+        loss = (torch.FloatTensor(is_weights).to(self.device) * self.loss_func(q_eval, q_target)).mean() + loss_policy
         self.optimizer.zero_grad()
         loss.backward()
         for param in self.policy_net.parameters():
@@ -173,11 +249,7 @@ class Agent(object):
         for param in self.policy.parameters():
             param.grad.data.clamp_(-1, 1)
         self.optimizer.step()
-        return {
-            'loss': loss.detach().cpu().item(),
-            'q_loss': q_loss.detach().cpu().item(),
-            'policy_loss': loss_policy.detach().cpu().item()
-        }
+        return loss.data
     
     def save_model(self, data_name, filename, epoch_user):
         model_file = TMP_DIR[data_name] + '/RL-agent/' + filename + '-epoch-{}.tar'.format(epoch_user)

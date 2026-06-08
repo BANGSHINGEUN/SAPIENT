@@ -89,23 +89,3 @@ class ReplayMemoryPER(object):
         
     def __len__(self):
         return self.tree.n_entries
-        
-class TotalBuffer:
-    def __init__(self, buffer_size=2):
-        self.buffer = []
-        self.buffer_size = buffer_size
-        self.num_user = 0
-    
-    def add(self, user_trajectory_buffer):
-        if self.num_user < self.buffer_size:
-            self.num_user += 1
-        else:
-            self.buffer.pop(0)
-        self.buffer.append(user_trajectory_buffer)
-        
-    def sample(self):
-        idx = np.random.randint(0, self.num_user)
-        return self.buffer[idx]
-        
-    def __len__(self):
-        return len(self.buffer)
