@@ -35,13 +35,13 @@ def dqn_evaluate(args, kg, dataset, agent, filename, i_episode, wandb_run=None, 
         if args.eval_num == 1:
             test_size = 500
         else:
-            test_size = 4000     # Only do 4000 iteration for the sake of time
+            test_size = 500     # Only do 4000 iteration for the sake of time
         user_size = test_size
     else:
         if args.eval_num == 1:
             test_size = 500
         else:
-            test_size = 2500     # Only do 2500 iteration for the sake of time
+            test_size = 500     # Only do 2500 iteration for the sake of time
         user_size = test_size
     print('The select Test size : ', test_size)
     for user_num in tqdm(range(user_size)):

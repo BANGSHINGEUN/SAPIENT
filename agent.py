@@ -98,7 +98,8 @@ class Agent(object):
             if (not feature) or (not item):
                 cand2 = item+feature
             else:
-                selection = Categorical(self.policy(state_emb).softmax(dim=-1).squeeze()).sample()
+                logits = self.policy(state_emb).squeeze(0)
+                selection = Categorical(logits=logits).sample()
                 if selection == 0:
                     cand2 = feature
                 else:
@@ -188,15 +189,22 @@ class Agent(object):
             batched_action_types.extend([x[1] for x in buffer[idx][0]])
         state_embs = self.gcn_net(batched_states)
         action_types = torch.LongTensor(batched_action_types).to(self.device)
-        temp = torch.split(torch.log(torch.gather(self.policy(state_embs).softmax(dim=-1), 1, action_types.unsqueeze(1))), traj_length_list)
+        log_probs = F.log_softmax(self.policy(state_embs), dim=-1)
+        selected_log_probs = torch.gather(log_probs, 1, action_types.unsqueeze(1)).squeeze(1)
+        temp = torch.split(selected_log_probs, traj_length_list)
         for idx, log_likelihood in enumerate(temp):
-            traj_likelihood[sorted_traj_idx[idx]] = torch.exp(torch.sum(log_likelihood)).squeeze()
-        loss = 1.0
+            traj_likelihood[sorted_traj_idx[idx]] = torch.sum(log_likelihood)
+        total_loss = torch.tensor(0.0, device=self.device)
         for i in range(len(sorted_traj_idx)):
             idx = sorted_traj_idx[i]
-            loss *= traj_likelihood[idx]
-            loss /= torch.sum(torch.stack([traj_likelihood[sorted_traj_idx[j]] for j in range(i,len(sorted_traj_idx))]))
-        total_loss = -torch.log(loss)
+            numerator = traj_likelihood[idx]
+            denominator = torch.logsumexp(
+                torch.stack([traj_likelihood[sorted_traj_idx[j]] for j in range(i,len(sorted_traj_idx))]),
+                dim=0
+            )
+            total_loss = total_loss - (numerator - denominator)
+        if not torch.isfinite(total_loss):
+            return None
         self.optimizer_policy_network.zero_grad()
         total_loss.backward()
         for param in self.policy.parameters():
