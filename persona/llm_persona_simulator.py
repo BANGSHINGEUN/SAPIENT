@@ -105,6 +105,12 @@ class LLMPersonaSimulator:
                 uncertain.append(fid)  # missing / 0 / parse failure -> uncertain
         utterance = out.get("utterance", "") if isinstance(out, dict) else ""
         self.dialog_history.append({"action": "asked features", "utterance": utterance})
+        print('  [ask] offered : {}'.format([c["label"] for c in cards]))
+        print('  [ask] persona : "{}"'.format(utterance))
+        print('  [ask] -> acc={} rej={} unc={}'.format(
+            [self.renderer.label(i) for i in accepted],
+            [self.renderer.label(i) for i in rejected],
+            [self.renderer.label(i) for i in uncertain]))
         return {
             "utterance": utterance,
             "accepted_ids": accepted,
@@ -147,6 +153,11 @@ class LLMPersonaSimulator:
         rejected = [i for i in item_ids if i not in accepted]
         utterance = out.get("utterance", "") if isinstance(out, dict) else ""
         self.dialog_history.append({"action": "recommended items", "utterance": utterance})
+        print('  [rec] offered : {}'.format(
+            [{"id": c["id"], "attrs": c["attributes"], "stars": c["stars"], "price": c["price"]}
+             for c in cards]))
+        print('  [rec] persona : "{}"'.format(utterance))
+        print('  [rec] -> accepted: {}'.format(accepted))
         return {"utterance": utterance, "accepted_ids": accepted, "rejected_ids": rejected}
 
     # -- broad/large feature gate -------------------------------------
@@ -161,4 +172,5 @@ class LLMPersonaSimulator:
         )
         out = self.client.complete_json(LARGE_SYSTEM, user_prompt)
         accepted = isinstance(out, dict) and out.get("stance") == "accept"
+        print('  [ask_large] {} -> {}'.format(members, 'accept' if accepted else 'reject'))
         return {"accepted": accepted}

@@ -9,7 +9,10 @@ The aggregation is done over every processed user (not in observe_num blocks),
 so it stays correct for small slices used in smoke tests.
 """
 
+import json
 import math
+import os
+import sys
 import time
 from itertools import count
 
@@ -18,6 +21,21 @@ import torch
 from utils import *
 from RL.env_llm_persona import LLMPersonaRecommendEnv
 from wandb_utils import wandb_log
+
+
+class _Tee:
+    """Write to several streams at once (console + log file)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
 
 
 def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim,
@@ -40,79 +58,102 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
     SR5 = SR10 = SR15 = AvgT = Rank = total_reward = 0
     verbose_n = getattr(args, 'persona_verbose_num', 5)
 
-    for user_num in range(user_size):
-        if user_num >= verbose_n:
-            blockPrint()
-        if not args.fix_emb:
-            state, cand, action_space = test_env.reset(
-                agent.gcn_net.embedding.weight.data.cpu().detach().numpy())
-        else:
-            state, cand, action_space = test_env.reset()
+    # Tee verbose output to console + a log file; suppress detail past verbose_n.
+    real_stdout = sys.__stdout__
+    os.makedirs('logs', exist_ok=True)
+    log_path = os.path.join('logs', 'persona_eval_{}_ep{}_{}.log'.format(
+        args.data_name, args.load_rl_epoch, time.strftime('%Y%m%d-%H%M%S')))
+    logf = open(log_path, 'w', encoding='utf-8')
+    tee = _Tee(real_stdout, logf)
+    devnull = open(os.devnull, 'w')
+    print('Persona evaluation logging to {}'.format(log_path))
 
-        if user_num < verbose_n and test_env.user_sim is not None:
-            print('[persona] {}'.format(test_env.user_sim.persona))
+    try:
+        for user_num in range(user_size):
+            sys.stdout = tee
+            print('\n' + '=' * 60)
+            print('[persona-eval] EPISODE {}/{}'.format(user_num + 1, user_size))
+            print('=' * 60)
+            # detailed dialog for the first verbose_n episodes only
+            sys.stdout = tee if user_num < verbose_n else devnull
 
-        epi_reward = 0
-        is_last_turn = False
-        for t in count():
-            if t == 14:
-                is_last_turn = True
-            action, sorted_actions, _ = agent.select_action(
-                state, cand, action_space, test_env, is_test=True, is_last_turn=is_last_turn)
-            next_state, next_cand, action_space, reward, done = test_env.step(
-                action.item(), sorted_actions)
-            epi_reward += reward
-            reward = torch.tensor([reward], device=args.device, dtype=torch.float)
-            if done:
-                next_state = None
-            state = next_state
-            cand = next_cand
-            if done:
-                enablePrint()
-                if reward.item() == 1:  # persona accepted a recommendation
-                    if t < 5:
-                        SR5 += 1; SR10 += 1; SR15 += 1
-                    elif t < 10:
-                        SR10 += 1; SR15 += 1
-                    else:
-                        SR15 += 1
-                    Rank += (1 / math.log(t + 3, 2)
-                             + (1 / math.log(t + 2, 2) - 1 / math.log(t + 3, 2)) / math.log(done + 1, 2))
-                total_reward += epi_reward
-                AvgT += t + 1
-                break
-        enablePrint()
+            if not args.fix_emb:
+                state, cand, action_space = test_env.reset(
+                    agent.gcn_net.embedding.weight.data.cpu().detach().numpy())
+            else:
+                state, cand, action_space = test_env.reset()
 
-    n = max(user_size, 1)
-    persona_sr5, persona_sr10, persona_sr15 = SR5 / n, SR10 / n, SR15 / n
-    avg_turn, rank_mean, reward_mean = AvgT / n, Rank / n, total_reward / n
+            if user_num < verbose_n and test_env.user_sim is not None:
+                print('[persona]\n' + json.dumps(
+                    test_env.user_sim.persona, indent=2, ensure_ascii=False))
 
-    m = test_env.metrics
-    feat_total = max(m['feature_total'], 1)
-    rec_total = max(m['rec_total'], 1)
-    accept_total = max(m['accept_event_total'], 1)
-    target_present = max(m['target_present_total'], 1)
-    metrics = {
-        'persona/sr5': persona_sr5,
-        'persona/sr10': persona_sr10,
-        'persona/sr15': persona_sr15,
-        'persona/avg_turn': avg_turn,
-        'persona/rank': rank_mean,
-        'persona/reward': reward_mean,
-        'persona/feature_disagreement_rate': m['feature_disagree'] / feat_total,
-        'persona/uncertain_rate': m['feature_uncertain'] / feat_total,
-        'persona/item_disagreement_rate': m['rec_disagree'] / rec_total,
-        'persona/nontarget_accept_rate': m['nontarget_accept'] / accept_total,
-        'persona/target_reject_rate': m['target_reject'] / target_present,
-        'persona/eval_size': user_size,
-    }
+            epi_reward = 0
+            is_last_turn = False
+            for t in count():
+                if t == 14:
+                    is_last_turn = True
+                action, sorted_actions, _ = agent.select_action(
+                    state, cand, action_space, test_env, is_test=True, is_last_turn=is_last_turn)
+                next_state, next_cand, action_space, reward, done = test_env.step(
+                    action.item(), sorted_actions)
+                epi_reward += reward
+                reward = torch.tensor([reward], device=args.device, dtype=torch.float)
+                if done:
+                    next_state = None
+                state = next_state
+                cand = next_cand
+                if done:
+                    sys.stdout = tee
+                    if reward.item() == 1:  # persona accepted a recommendation
+                        if t < 5:
+                            SR5 += 1; SR10 += 1; SR15 += 1
+                        elif t < 10:
+                            SR10 += 1; SR15 += 1
+                        else:
+                            SR15 += 1
+                        Rank += (1 / math.log(t + 3, 2)
+                                 + (1 / math.log(t + 2, 2) - 1 / math.log(t + 3, 2)) / math.log(done + 1, 2))
+                    total_reward += epi_reward
+                    AvgT += t + 1
+                    break
+            sys.stdout = tee
 
-    print('\n========== PERSONA EVALUATION ==========')
-    for k, v in metrics.items():
-        print('{:40s}: {}'.format(k, v))
-    print('raw counts: {}'.format(m))
-    print('elapsed: {:.1f}s'.format(time.time() - start))
+        n = max(user_size, 1)
+        persona_sr5, persona_sr10, persona_sr15 = SR5 / n, SR10 / n, SR15 / n
+        avg_turn, rank_mean, reward_mean = AvgT / n, Rank / n, total_reward / n
 
-    wandb_log(wandb_run, metrics, step=wandb_step if wandb_step is not None else i_episode)
+        m = test_env.metrics
+        feat_total = max(m['feature_total'], 1)
+        rec_total = max(m['rec_total'], 1)
+        accept_total = max(m['accept_event_total'], 1)
+        target_present = max(m['target_present_total'], 1)
+        metrics = {
+            'persona/sr5': persona_sr5,
+            'persona/sr10': persona_sr10,
+            'persona/sr15': persona_sr15,
+            'persona/avg_turn': avg_turn,
+            'persona/rank': rank_mean,
+            'persona/reward': reward_mean,
+            'persona/feature_disagreement_rate': m['feature_disagree'] / feat_total,
+            'persona/uncertain_rate': m['feature_uncertain'] / feat_total,
+            'persona/item_disagreement_rate': m['rec_disagree'] / rec_total,
+            'persona/nontarget_accept_rate': m['nontarget_accept'] / accept_total,
+            'persona/target_reject_rate': m['target_reject'] / target_present,
+            'persona/eval_size': user_size,
+        }
+
+        sys.stdout = tee
+        print('\n========== PERSONA EVALUATION ==========')
+        for k, v in metrics.items():
+            print('{:40s}: {}'.format(k, v))
+        print('raw counts: {}'.format(m))
+        print('elapsed: {:.1f}s'.format(time.time() - start))
+        print('log saved to: {}'.format(log_path))
+
+        wandb_log(wandb_run, metrics, step=wandb_step if wandb_step is not None else i_episode)
+    finally:
+        sys.stdout = real_stdout
+        logf.close()
+        devnull.close()
 
     return persona_sr5, persona_sr10, persona_sr15, avg_turn, rank_mean

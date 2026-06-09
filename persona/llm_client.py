@@ -12,7 +12,7 @@ import time
 
 
 class OpenAIJSONClient:
-    def __init__(self, model="gpt-4o-mini", temperature=0.7, max_retries=3):
+    def __init__(self, model="gpt-4o-mini", temperature=0.7, max_retries=3, request_timeout=30):
         try:
             from dotenv import load_dotenv
             from openai import OpenAI
@@ -26,7 +26,8 @@ class OpenAIJSONClient:
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not set in the environment / .env file.")
-        self._client = OpenAI(api_key=api_key)
+        # per-request timeout so a stalled connection never hangs the whole eval
+        self._client = OpenAI(api_key=api_key, timeout=request_timeout)
         self.model = model
         self.temperature = temperature
         self.max_retries = max_retries
@@ -48,6 +49,7 @@ class OpenAIJSONClient:
                 return json.loads(resp.choices[0].message.content)
             except Exception as err:  # network / rate-limit / JSON parse
                 last_err = err
+                print(f"[persona] LLM call attempt {attempt + 1}/{self.max_retries} failed: {err}")
                 time.sleep(min(2 ** attempt, 8))
         print(f"[persona] LLM call failed after {self.max_retries} retries: {last_err}")
         return None
