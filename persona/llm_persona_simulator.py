@@ -41,12 +41,21 @@ LARGE_SYSTEM = (
     "interested in this broad direction for your current outing. Return JSON only."
 )
 
+SUMMARY_SYSTEM = (
+    "You are simulating a Yelp user who has ALREADY decided which options to accept "
+    "or reject. " + _SEPARATING + "\n"
+    "Write ONE short first-person sentence giving your overall reaction to the whole "
+    "set. It must be consistent with the decision given and speak about the set as a "
+    "whole, not just one option. Return JSON only."
+)
+
 
 class LLMPersonaSimulator:
     def __init__(self, renderer, client, rec_accept_utility=7, persona_top_k=8):
         self.renderer = renderer
         self.client = client
         self.rec_accept_utility = rec_accept_utility
+        self.feature_accept_min = 1
         self.persona_top_k = persona_top_k
         self.persona = None
         self.dialog_history = []
@@ -58,6 +67,12 @@ class LLMPersonaSimulator:
             kg, user_id, p0_feature_id, self.renderer,
             client=self.client, top_k=self.persona_top_k,
         )
+        # strictness (history-derived, in [0.3, 0.9]) drives how picky accepts are:
+        # a stricter persona needs higher utility to accept a recommendation and
+        # only accepts strongly-liked features.
+        s = float(self.persona.get("strictness", 0.6))
+        self.rec_accept_utility = round(min(9.5, max(5.0, 5.5 + 3.0 * s)), 1)
+        self.feature_accept_min = 2 if s >= 0.7 else 1
         self.dialog_history = []
 
     def _history_text(self):
@@ -71,17 +86,48 @@ class LLMPersonaSimulator:
     def _persona_text(self):
         return json.dumps(self.persona, ensure_ascii=False, indent=2)
 
+    def _strictness_text(self):
+        s = float(self.persona.get("strictness", 0.6)) if isinstance(self.persona, dict) else 0.6
+        return (
+            f"Your strictness is {s:.2f} on a 0..1 scale (0 = very easy-going, "
+            f"1 = very hard to please). The higher it is, the more demanding you "
+            f"are: rate utility lower and accept only options that clearly fit."
+        )
+
+    def _overall_utterance(self, decision_summary, fallback):
+        """One holistic sentence grounded on the already-resolved decision.
+
+        Runs a second LLM call that receives the *resolved* accept/reject outcome,
+        so the spoken summary covers the whole set yet cannot contradict it. Falls
+        back to `fallback` (a deterministic single-reason line) on any failure.
+        """
+        prompt = (
+            f"Private persona:\n{self._persona_text()}\n\n"
+            f"Your decision (already made):\n{decision_summary}\n\n"
+            "In one short first-person sentence, give your overall reaction to the "
+            "whole set, consistent with the decision above (do not contradict it). "
+            "Return JSON: {\"utterance\": string}"
+        )
+        out = self.client.complete_json(SUMMARY_SYSTEM, prompt)
+        if isinstance(out, dict):
+            u = out.get("utterance")
+            if isinstance(u, str) and u.strip():
+                return u.strip()
+        return fallback
+
     # -- feature questions --------------------------------------------
     def respond_ask(self, asked_feature_ids):
         cards = [self.renderer.feature_card(f) for f in asked_feature_ids]
         user_prompt = (
             f"Private persona:\n{self._persona_text()}\n\n"
+            f"{self._strictness_text()}\n\n"
             f"Conversation so far:\n{self._history_text()}\n\n"
             f"The recommender asks whether you like any of these features:\n"
             f"{json.dumps(cards, ensure_ascii=False)}\n\n"
-            "Return JSON: {\"utterance\": string, \"feature_feedback\": "
+            "Return JSON: {\"feature_feedback\": "
             "[{\"id\": int, \"stance\": \"accept\"|\"reject\"|\"uncertain\", "
-            "\"score\": -2|-1|0|1|2, \"reason\": string}]}"
+            "\"score\": -2|-1|0|1|2, \"reason\": string}]}. Each reason must be one "
+            "sentence justifying that feature's own stance."
         )
         out = self.client.complete_json(ASK_SYSTEM, user_prompt)
         accepted, rejected, uncertain, by_id = [], [], [], {}
@@ -93,17 +139,45 @@ class LLMPersonaSimulator:
             fb = by_id.get(int(fid))
             score = fb.get("score") if isinstance(fb, dict) else None
             stance = fb.get("stance") if isinstance(fb, dict) else None
-            if isinstance(score, (int, float)) and score >= 1:
-                accepted.append(fid)
-            elif isinstance(score, (int, float)) and score <= -1:
-                rejected.append(fid)
+            if isinstance(score, (int, float)):
+                # numeric score governs; threshold (feature_accept_min) scales with
+                # strictness so a picky persona rejects mildly-liked features.
+                if score >= self.feature_accept_min:
+                    accepted.append(fid)
+                elif score <= -1:
+                    rejected.append(fid)
+                else:
+                    uncertain.append(fid)  # below accept threshold but not a reject
             elif stance == "accept":
                 accepted.append(fid)
             elif stance == "reject":
                 rejected.append(fid)
             else:
-                uncertain.append(fid)  # missing / 0 / parse failure -> uncertain
-        utterance = out.get("utterance", "") if isinstance(out, dict) else ""
+                uncertain.append(fid)  # missing / parse failure -> uncertain
+        # Deterministic single-reason line, kept as a safe fallback.
+        if accepted:
+            fallback = (by_id.get(accepted[0], {}).get("reason")
+                        or "These fit what I'm looking for.")
+        elif rejected:
+            fallback = (by_id.get(rejected[0], {}).get("reason")
+                        or "None of these fit what I want.")
+        else:
+            fallback = "I don't feel strongly about these."
+        # Holistic overall reaction grounded on the resolved decision (2nd call).
+        lbl = {c["id"]: c["label"] for c in cards}
+        notes = "; ".join(
+            "{}: {}".format(lbl.get(i, i), by_id[i].get("reason", ""))
+            for i in asked_feature_ids if i in by_id)
+        decision_summary = (
+            "Accepted features: {}. Rejected: {}. Neutral/uncertain: {}.\n"
+            "Per-feature notes: {}".format(
+                [lbl.get(i, i) for i in accepted] or "none",
+                [lbl.get(i, i) for i in rejected] or "none",
+                [lbl.get(i, i) for i in uncertain] or "none",
+                notes,
+            )
+        )
+        utterance = self._overall_utterance(decision_summary, fallback)
         self.dialog_history.append({"action": "asked features", "utterance": utterance})
         print('  [ask] offered : {}'.format([c["label"] for c in cards]))
         print('  [ask] persona : "{}"'.format(utterance))
@@ -123,12 +197,14 @@ class LLMPersonaSimulator:
         cards = [self.renderer.item_card(i) for i in item_ids]
         user_prompt = (
             f"Private persona:\n{self._persona_text()}\n\n"
+            f"{self._strictness_text()}\n\n"
             f"Conversation so far:\n{self._history_text()}\n\n"
             f"The recommender recommends these items:\n"
             f"{json.dumps(cards, ensure_ascii=False)}\n\n"
-            "Return JSON: {\"utterance\": string, \"item_feedback\": "
+            "Return JSON: {\"item_feedback\": "
             "[{\"id\": int, \"decision\": \"accept\"|\"reject\", \"utility\": int, "
-            "\"reason\": string}]}"
+            "\"reason\": string}]}. Each reason must be one sentence justifying that "
+            "item's own decision."
         )
         out = self.client.complete_json(REC_SYSTEM, user_prompt)
         by_id = {}
@@ -151,26 +227,63 @@ class LLMPersonaSimulator:
             candidates.sort(key=lambda x: x[1], reverse=True)
             accepted = [candidates[0][0]]
         rejected = [i for i in item_ids if i not in accepted]
-        utterance = out.get("utterance", "") if isinstance(out, dict) else ""
+        # Deterministic single-reason line, kept as a safe fallback.
+        if accepted:
+            fallback = (by_id.get(accepted[0], {}).get("reason")
+                        or "This one fits what I'm looking for.")
+        else:
+            top = max(by_id.values(), key=lambda fb: fb.get("utility", 0), default=None)
+            fallback = ((top or {}).get("reason")
+                        or "None of these fit what I'm looking for right now.")
+        # Holistic overall reaction, grounded on the resolved decision (2nd call).
+        if accepted:
+            attrs = self.renderer.item_card(accepted[0])["attributes"][:3]
+            acc_desc = "#{} ({})".format(accepted[0], ", ".join(attrs))
+        else:
+            acc_desc = "none"
+        notes = "; ".join(
+            "#{}: {}".format(i, by_id[i].get("reason", "")) for i in item_ids if i in by_id)
+        decision_summary = (
+            "You accepted {} and rejected the rest of the {} recommended places.\n"
+            "Per-item notes: {}".format(acc_desc, len(item_ids), notes)
+        )
+        utterance = self._overall_utterance(decision_summary, fallback)
         self.dialog_history.append({"action": "recommended items", "utterance": utterance})
-        print('  [rec] offered : {}'.format(
-            [{"id": c["id"], "attrs": c["attributes"], "stars": c["stars"], "price": c["price"]}
-             for c in cards]))
+        print('  [rec] offered :')
+        for c in cards:
+            print('      {}'.format(
+                {"id": c["id"], "attrs": c["attributes"], "stars": c["stars"], "price": c["price"]}))
         print('  [rec] persona : "{}"'.format(utterance))
         print('  [rec] -> accepted: {}'.format(accepted))
         return {"utterance": utterance, "accepted_ids": accepted, "rejected_ids": rejected}
 
     # -- broad/large feature gate -------------------------------------
     def respond_ask_large(self, large_feature_id, member_feature_ids):
+        category = self.renderer.large_label(large_feature_id)
         members = [self.renderer.label(f) for f in member_feature_ids]
         user_prompt = (
             f"Private persona:\n{self._persona_text()}\n\n"
             f"Conversation so far:\n{self._history_text()}\n\n"
-            f"The recommender asks about this broad category (examples of what it "
-            f"covers): {json.dumps(members, ensure_ascii=False)}\n\n"
+            f"The recommender asks whether you care about this broad category: "
+            f"\"{category}\" (examples of what it covers): "
+            f"{json.dumps(members, ensure_ascii=False)}\n\n"
             "Return JSON: {\"stance\": \"accept\"|\"reject\", \"reason\": string}"
         )
         out = self.client.complete_json(LARGE_SYSTEM, user_prompt)
         accepted = isinstance(out, dict) and out.get("stance") == "accept"
-        print('  [ask_large] {} -> {}'.format(members, 'accept' if accepted else 'reject'))
+        # stance and reason are one atomic decision, so the reason always justifies
+        # the stance — surface it as the persona's spoken answer.
+        reason = out.get("reason") if isinstance(out, dict) else None
+        if isinstance(reason, str) and reason.strip():
+            utterance = reason.strip()
+        else:
+            utterance = ("Yes, that direction works for me." if accepted
+                         else "No, that's not what I'm after.")
+        self.dialog_history.append({
+            "action": f'asked whether you care about "{category}"',
+            "utterance": utterance,
+        })
+        print('  [ask_large] {} -> {}'.format(
+            category, 'accept' if accepted else 'reject'))
+        print('  [ask_large] persona : "{}"'.format(utterance))
         return {"accepted": accepted}

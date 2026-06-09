@@ -27,6 +27,10 @@ class YelpCardRenderer:
             label_to_id = json.load(f)
         # feature id -> raw label ("category_Tours", "star_4", ...)
         self.id_to_label = {int(v): k for k, v in label_to_id.items()}
+        with open(os.path.join(gen, "first-layer_merged_tag_map.json"), encoding="utf-8") as f:
+            large_label_to_id = json.load(f)
+        # large (first-layer) feature id -> raw category name ("price", "Nightlife", ...)
+        self.large_id_to_name = {int(v): k for k, v in large_label_to_id.items()}
         with open(os.path.join(gen, "item_dict-original_tag.json"), encoding="utf-8") as f:
             item_dict = json.load(f)
         # item id (int) -> feature_index list
@@ -50,6 +54,27 @@ class YelpCardRenderer:
 
     def label(self, feature_id):
         return self._split(self.id_to_label.get(int(feature_id)))[1]
+
+    # large/first-layer categories that are structural axes rather than cuisines
+    _LARGE_PRETTY = {
+        "price": "price level",
+        "stars": "star rating",
+        "city": "city / location",
+    }
+
+    def large_label(self, large_feature_id):
+        """Human-readable name for a first-layer (broad category) feature id.
+
+        Ids without a first-layer parent in the taxonomy land in the env's
+        ``other_feature`` catch-all bucket (not present in the first-layer map),
+        so they fall through to a generic "other categories" label.
+        """
+        raw = self.large_id_to_name.get(int(large_feature_id))
+        if raw is None:
+            return "other / miscellaneous categories"
+        if raw in self._LARGE_PRETTY:
+            return self._LARGE_PRETTY[raw]
+        return raw.replace("_", " & ")
 
     # -- public card API ----------------------------------------------
     def feature_card(self, feature_id):
