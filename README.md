@@ -29,7 +29,7 @@ wandb==0.27.0
 python-dotenv==1.2.2
 ```
 
-W&B를 사용할 경우 `.env`에 API key를 넣습니다. `.env`는 git에 올리지 않습니다.
+W&B를 사용할 경우 `.env`에 API key를 넣습니다. `.env`는 git에 올리지 않습니다. persona 평가(`evaluate_persona.py`)를 돌리려면 `OPENAI_API_KEY`도 필요합니다.
 
 ```env
 WANDB_API_KEY=your_api_key
@@ -37,6 +37,7 @@ WANDB_PROJECT=SAPIENT
 WANDB_ENTITY=
 WANDB_MODE=online
 WANDB_NAME=
+OPENAI_API_KEY=your_openai_api_key
 ```
 
 ## Run
@@ -76,6 +77,30 @@ python evaluate.py --data_name LAST_FM_STAR --load_rl_epoch <epoch> --gpu 0 --wa
 
 W&B에는 학습 loss, SR@5/10/15, 평균 turn, rank, reward, replay memory size, ask/recommend action ratio, optimizer update 수와 평가 metric이 기록됩니다.
 
+### Persona evaluation (LLM 시뮬레이터)
+
+학습된 checkpoint를 결정론적 oracle 대신 **LLM 페르소나 유저** 상대로 평가합니다. `OPENAI_API_KEY`가 `.env`에 있어야 하며, 현재 **YELP_STAR**만 지원합니다.
+
+```bash
+python evaluate_persona.py --data_name YELP_STAR --load_rl_epoch <epoch> --gpu 0 \
+    --llm_model gpt-4o-mini --persona_eval_size 30
+```
+
+W&B에 결과를 남기려면 `--wandb`를 추가합니다.
+
+주요 옵션:
+
+| 플래그 | 기본값 | 설명 |
+|--------|--------|------|
+| `--llm_model` | gpt-4o-mini | 페르소나에 쓸 OpenAI 모델 |
+| `--llm_temperature` | 0.7 | LLM 샘플링 온도 (재현성 원하면 0) |
+| `--persona_eval_size` | 30 | 평가 튜플 수 상한 (LLM 호출 비용 제어) |
+| `--rec_accept_utility` | 7 | 페르소나가 추천을 수락하는 최소 utility(0~10) |
+| `--persona_top_k` | 8 | 페르소나 카드에 쓰는 이력 카테고리 수 |
+| `--persona_verbose_num` | 5 | 앞 N개 튜플의 페르소나/발화를 출력 |
+
+Persona-SR(@5/10/15)과 함께 rule-vs-LLM divergence 메트릭(feature/rec 불일치율 등)이 보고됩니다. 자세한 시뮬레이터 구조는 [persona/README.md](persona/README.md)를 참고하세요.
+
 sampling 병목을 확인하려면 `--profile`을 추가합니다.
 
 ```bash
@@ -93,6 +118,7 @@ python RL_model.py --data_name MOVIE --gpu 0 --wandb --profile --max_steps 1 --s
 - `construct_graph.py`: `kg.pkl`에서 DGL heterograph를 생성합니다.
 - `utils.py`: dataset, kg, embedding, checkpoint 경로와 load/save 유틸리티를 정의합니다.
 - `evaluate.py`, `RL/RL_evaluate.py`: 학습된 agent의 SR@5/10/15, AvgT, Rank 등을 평가합니다.
+- `evaluate_persona.py`, `persona/`: LLM 페르소나 시뮬레이터로 평가하는 진입점과 패키지입니다 (학습 무관, 평가 전용). 구조는 `persona/README.md` 참고.
 - `graph_init.py`, `Graph_generate/`: dataset과 knowledge graph 전처리 코드입니다.
 - `efficiency/`: SAPIENT-e 구현입니다.
 
