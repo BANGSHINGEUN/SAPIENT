@@ -12,7 +12,7 @@ import time
 
 
 class OpenAIJSONClient:
-    def __init__(self, model="gpt-4o-mini", temperature=0.7, max_retries=3, request_timeout=30):
+    def __init__(self, model="gpt-4o-mini", max_retries=3, request_timeout=30):
         try:
             from dotenv import load_dotenv
             from openai import OpenAI
@@ -29,7 +29,6 @@ class OpenAIJSONClient:
         # per-request timeout so a stalled connection never hangs the whole eval
         self._client = OpenAI(api_key=api_key, timeout=request_timeout)
         self.model = model
-        self.temperature = temperature
         self.max_retries = max_retries
 
     def complete_json(self, system_prompt, user_prompt):
@@ -39,7 +38,6 @@ class OpenAIJSONClient:
             try:
                 resp = self._client.chat.completions.create(
                     model=self.model,
-                    temperature=self.temperature,
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": system_prompt},

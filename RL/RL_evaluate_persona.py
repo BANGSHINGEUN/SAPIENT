@@ -17,6 +17,7 @@ import time
 from itertools import count
 
 import torch
+from tqdm import tqdm
 
 from utils import *
 from RL.env_llm_persona import LLMPersonaRecommendEnv
@@ -63,13 +64,13 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
     os.makedirs('logs', exist_ok=True)
     log_path = os.path.join('logs', 'persona_eval_{}_ep{}_{}.log'.format(
         args.data_name, args.load_rl_epoch, time.strftime('%Y%m%d-%H%M%S')))
-    logf = open(log_path, 'w', encoding='utf-8')
+    logf = open(log_path, 'w', buffering=1, encoding='utf-8')  # line-buffered: dialog hits disk live
     tee = _Tee(real_stdout, logf)
     devnull = open(os.devnull, 'w')
     print('Persona evaluation logging to {}'.format(log_path))
 
     try:
-        for user_num in range(user_size):
+        for user_num in tqdm(range(user_size), desc='persona-eval', file=sys.stderr):
             sys.stdout = tee
             print('\n' + '=' * 60)
             print('[persona-eval] EPISODE {}/{}'.format(user_num + 1, user_size))

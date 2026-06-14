@@ -208,13 +208,21 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
         else:
             reward = self.reward_dict['rec_fail']
             self.conver_his[self.cur_conver_step] = self.history_dict['rec_fail']
-            if len(self.cand_items) > self.rec_num:
-                for item in recom_items:
+            # ALWAYS drop the rejected items (no `len > rec_num` guard). The parent
+            # guard assumes the oracle invariant "target is always in cand_items"
+            # (rule pruning), so a small pool is guaranteed to succeed and items are
+            # kept. The persona prunes by persona-accepted features, so the target
+            # can be pruned out -> a small pool fails -> keeping items would make the
+            # agent re-recommend the same dead item every turn until max_turn.
+            for item in recom_items:
+                if item in self.item_feature_pair:
                     del self.item_feature_pair[item]
+                if item in self.cand_items:
                     idx = self.cand_items.index(item)
                     self.cand_items.pop(idx)
                     self.cand_item_score.pop(idx)
-            done = 0
+            # nothing left to recommend -> dead end, end the episode instead of looping
+            done = 1 if len(self.cand_items) == 0 else 0
         return reward, done
 
     # -- step copied verbatim from parent; ONLY the large-feature gate --

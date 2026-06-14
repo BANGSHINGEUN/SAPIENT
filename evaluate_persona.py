@@ -39,7 +39,7 @@ FeatureDict = {
 
 def build_simulator(args):
     renderer = get_renderer(args.data_name, DATA_DIR[args.data_name])
-    client = OpenAIJSONClient(model=args.llm_model, temperature=args.llm_temperature)
+    client = OpenAIJSONClient(model=args.llm_model)
     return LLMPersonaSimulator(
         renderer, client,
         rec_accept_utility=args.rec_accept_utility,
@@ -110,7 +110,6 @@ def main():
     # --- persona-specific flags ---
     parser.add_argument('--use_llm_persona', action='store_true', help='(kept for parity; this script always uses the persona simulator)')
     parser.add_argument('--llm_model', type=str, default='gpt-4o-mini', help='OpenAI model id for the persona')
-    parser.add_argument('--llm_temperature', type=float, default=0.7, help='LLM sampling temperature')
     parser.add_argument('--persona_top_k', type=int, default=8, help='top-k history categories used in the persona card')
     parser.add_argument('--rec_accept_utility', type=int, default=7, help='min utility (0..10) for the persona to accept an item')
     parser.add_argument('--persona_eval_size', type=int, default=30, help='cap on number of test tuples (controls LLM cost)')
@@ -120,7 +119,12 @@ def main():
     add_wandb_args(parser)
     args = parser.parse_args()
 
-    os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
+    # Under SLURM the scheduler already sets CUDA_VISIBLE_DEVICES to the allocated
+    # GPU; overriding with --gpu can point CUDA outside our cgroup. Only honor
+    # --gpu when not launched by SLURM.
+    if not os.environ.get('SLURM_JOB_ID'):
+        os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
+    print('CUDA_VISIBLE_DEVICES={}'.format(os.environ.get('CUDA_VISIBLE_DEVICES')))
     args.device = torch.device('cuda') if torch.cuda.is_available() else 'cpu'
     print(args.device)
     print('data_set:{}'.format(args.data_name))

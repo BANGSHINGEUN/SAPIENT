@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=12:00:00
+#SBATCH --time=01:00:00
 #SBATCH --output=logs/eval_persona_%j.out
 #SBATCH --error=logs/eval_persona_%j.err
 
@@ -14,12 +14,17 @@ set -euo pipefail
 source /home/s2/shingeunbang/anaconda3/etc/profile.d/conda.sh
 conda activate SA
 
+export PYTHONUNBUFFERED=1   # stream stdout live so dialog/progress show in .out
+
 cd /home/s2/shingeunbang/SAPIENT
 
 echo "Node: $(hostname)  GPU: $CUDA_VISIBLE_DEVICES  Start: $(date)"
-nvidia-smi
+# diagnostic only — must not abort the job (set -e) if a node mis-reports GPUs
+nvidia-smi || echo "WARN: nvidia-smi found no devices on $(hostname)"
 
+# gpt-5-nano persona eval. persona_verbose_num == persona_eval_size so EVERY eval
+# episode's dialog is printed to console AND saved to logs/persona_eval_*.log.
 python evaluate_persona.py --data_name YELP_STAR --load_rl_epoch 100 --gpu 0 \
-    --llm_model gpt-4o-mini --persona_eval_size 3
+    --llm_model gpt-5-nano --persona_eval_size 5 --persona_verbose_num 5
 
 echo "Done: $(date)"

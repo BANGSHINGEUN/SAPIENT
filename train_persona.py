@@ -248,9 +248,15 @@ def train_persona(args, kg, dataset, load_filename, save_filename, user_sim,
         }, step=train_step)
 
         if train_step % args.eval_num == 0:
-            SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean = dqn_evaluate_persona(
-                args, kg, dataset, agent, save_filename, train_step, user_sim,
-                wandb_run=wandb_run, wandb_step=train_step, allowed_users=test_users)
+            # log per-turn dialog + persona utterances during eval only; training
+            # sampling stays quiet. (caps at --persona_verbose_num episodes.)
+            user_sim.verbose = True
+            try:
+                SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean = dqn_evaluate_persona(
+                    args, kg, dataset, agent, save_filename, train_step, user_sim,
+                    wandb_run=wandb_run, wandb_step=train_step, allowed_users=test_users)
+            finally:
+                user_sim.verbose = False
             if SR15_mean > SR15_best:
                 SR5_best, SR10_best, SR15_best, AvgT_best, Rank_best = SR5_mean, SR10_mean, SR15_mean, AvgT_mean, Rank_mean
             print("best!!!!!!!!!SR5:{}, SR10:{}, SR15:{}, AvgT:{}, Rank:{}!!!!".format(
@@ -307,7 +313,6 @@ def main():
     parser.add_argument('--save_suffix', type=str, default='-persona', help='suffix appended to load_filename for saving post-trained checkpoints')
     # --- persona simulator flags ---
     parser.add_argument('--llm_model', type=str, default='gpt-4o-mini', help='OpenAI model id for the persona')
-    parser.add_argument('--llm_temperature', type=float, default=0.7, help='LLM sampling temperature')
     parser.add_argument('--persona_top_k', type=int, default=8, help='top-k history categories used in the persona card')
     parser.add_argument('--rec_accept_utility', type=int, default=7, help='min utility (0..10) for the persona to accept an item')
     parser.add_argument('--persona_eval_size', type=int, default=30, help='cap on number of test tuples per eval (controls LLM cost)')
