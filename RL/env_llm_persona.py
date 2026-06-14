@@ -12,9 +12,12 @@ from RL.env_multi_choice_question import MultiChoiceRecommendEnv
 
 
 class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
-    def __init__(self, *args, user_sim=None, **kwargs):
+    def __init__(self, *args, user_sim=None, allowed_users=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.user_sim = user_sim
+        self.allowed_users = set(int(u) for u in allowed_users) if allowed_users is not None else None
+        if self.allowed_users is not None:
+            self._restrict_to_allowed_users()
         self.user_neutral_feature = []
         # cumulative Rule-vs-LLM divergence metrics across the whole eval run
         self.metrics = {
@@ -28,6 +31,28 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
             "target_present_total": 0,  # rec events where a target was in the list
             "target_reject": 0,         # ... yet persona accepted no target
         }
+
+    def _restrict_to_allowed_users(self):
+        """Keep only ``allowed_users`` so train/eval are user-disjoint.
+
+        ``mode='train'`` filters the sampling pool (``user_weight_dict``);
+        ``mode='test'`` filters the sequential tuple array (``ui_array``).
+        """
+        import numpy as np
+        if self.mode == 'train':
+            kept = {u: w for u, w in self.user_weight_dict.items()
+                    if int(u) in self.allowed_users}
+            assert kept, 'no train users left after allowed_users filtering'
+            total = sum(kept.values())
+            if total > 0:
+                kept = {u: w / total for u, w in kept.items()}
+            self.user_weight_dict = kept
+            print('[user_split] train pool restricted to {} users'.format(len(kept)))
+        elif self.mode == 'test':
+            rows = [row for row in self.ui_array if int(row[0]) in self.allowed_users]
+            assert rows, 'no test tuples left after allowed_users filtering'
+            self.ui_array = np.array(rows, dtype=object)
+            print('[user_split] test tuples restricted to {} rows'.format(len(rows)))
 
     # -- episode lifecycle: build persona right after the parent reset --
     def _after_reset(self):

@@ -39,12 +39,12 @@ class _Tee:
 
 
 def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim,
-                         wandb_run=None, wandb_step=None):
+                         wandb_run=None, wandb_step=None, allowed_users=None):
     test_env = LLMPersonaRecommendEnv(
         kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
         cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num,
         mode='test', entropy_way=args.entropy_method, fm_epoch=args.fm_epoch,
-        user_sim=user_sim,
+        user_sim=user_sim, allowed_users=allowed_users,
     )
     set_random_seed(args.seed)
     start = time.time()

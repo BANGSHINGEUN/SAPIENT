@@ -51,22 +51,36 @@ SUMMARY_SYSTEM = (
 
 
 class LLMPersonaSimulator:
-    def __init__(self, renderer, client, rec_accept_utility=7, persona_top_k=8):
+    def __init__(self, renderer, client, rec_accept_utility=7, persona_top_k=8,
+                 cache_persona=True, verbose=True):
         self.renderer = renderer
         self.client = client
         self.rec_accept_utility = rec_accept_utility
         self.feature_accept_min = 1
         self.persona_top_k = persona_top_k
+        # cache built personas by (user_id, p0) to avoid re-calling the LLM on
+        # every reset (same user is reset num_rollouts times during training).
+        self.cache_persona = cache_persona
+        self._persona_cache = {}
+        # verbose=False (training) skips the cosmetic 2nd "utterance" LLM call
+        # and per-turn prints; the accept/reject decisions are unaffected.
+        self.verbose = verbose
         self.persona = None
         self.dialog_history = []
 
     # -- episode lifecycle --------------------------------------------
     def ensure_persona(self, kg, user_id, p0_feature_id):
         """Build the persona for a new episode (called from env.reset)."""
-        self.persona = build_persona_card(
-            kg, user_id, p0_feature_id, self.renderer,
-            client=self.client, top_k=self.persona_top_k,
-        )
+        key = (int(user_id), int(p0_feature_id))
+        if self.cache_persona and key in self._persona_cache:
+            self.persona = self._persona_cache[key]
+        else:
+            self.persona = build_persona_card(
+                kg, user_id, p0_feature_id, self.renderer,
+                client=self.client, top_k=self.persona_top_k,
+            )
+            if self.cache_persona:
+                self._persona_cache[key] = self.persona
         # strictness (history-derived, in [0.3, 0.9]) drives how picky accepts are:
         # a stricter persona needs higher utility to accept a recommendation and
         # only accepts strongly-liked features.
@@ -177,14 +191,19 @@ class LLMPersonaSimulator:
                 notes,
             )
         )
-        utterance = self._overall_utterance(decision_summary, fallback)
+        if self.verbose:
+            utterance = self._overall_utterance(decision_summary, fallback)  # 2nd LLM call
+        else:
+            utterance = fallback  # deterministic; no extra LLM call during training
         self.dialog_history.append({"action": "asked features", "utterance": utterance})
-        print('  [ask] offered : {}'.format([c["label"] for c in cards]))
-        print('  [ask] persona : "{}"'.format(utterance))
-        print('  [ask] -> acc={} rej={} unc={}'.format(
-            [self.renderer.label(i) for i in accepted],
-            [self.renderer.label(i) for i in rejected],
-            [self.renderer.label(i) for i in uncertain]))
+        if self.verbose:
+            # kept as print so the eval pipeline's stdout tee captures the dialog
+            print('  [ask] offered : {}'.format([c["label"] for c in cards]))
+            print('  [ask] persona : "{}"'.format(utterance))
+            print('  [ask] -> acc={} rej={} unc={}'.format(
+                [self.renderer.label(i) for i in accepted],
+                [self.renderer.label(i) for i in rejected],
+                [self.renderer.label(i) for i in uncertain]))
         return {
             "utterance": utterance,
             "accepted_ids": accepted,
@@ -247,14 +266,18 @@ class LLMPersonaSimulator:
             "You accepted {} and rejected the rest of the {} recommended places.\n"
             "Per-item notes: {}".format(acc_desc, len(item_ids), notes)
         )
-        utterance = self._overall_utterance(decision_summary, fallback)
+        if self.verbose:
+            utterance = self._overall_utterance(decision_summary, fallback)  # 2nd LLM call
+        else:
+            utterance = fallback  # deterministic; no extra LLM call during training
         self.dialog_history.append({"action": "recommended items", "utterance": utterance})
-        print('  [rec] offered :')
-        for c in cards:
-            print('      {}'.format(
-                {"id": c["id"], "attrs": c["attributes"], "stars": c["stars"], "price": c["price"]}))
-        print('  [rec] persona : "{}"'.format(utterance))
-        print('  [rec] -> accepted: {}'.format(accepted))
+        if self.verbose:
+            print('  [rec] offered :')
+            for c in cards:
+                print('      {}'.format(
+                    {"id": c["id"], "attrs": c["attributes"], "stars": c["stars"], "price": c["price"]}))
+            print('  [rec] persona : "{}"'.format(utterance))
+            print('  [rec] -> accepted: {}'.format(accepted))
         return {"utterance": utterance, "accepted_ids": accepted, "rejected_ids": rejected}
 
     # -- broad/large feature gate -------------------------------------
@@ -283,7 +306,8 @@ class LLMPersonaSimulator:
             "action": f'asked whether you care about "{category}"',
             "utterance": utterance,
         })
-        print('  [ask_large] {} -> {}'.format(
-            category, 'accept' if accepted else 'reject'))
-        print('  [ask_large] persona : "{}"'.format(utterance))
+        if self.verbose:
+            print('  [ask_large] {} -> {}'.format(
+                category, 'accept' if accepted else 'reject'))
+            print('  [ask_large] persona : "{}"'.format(utterance))
         return {"accepted": accepted}

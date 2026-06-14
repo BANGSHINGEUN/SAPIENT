@@ -44,6 +44,8 @@ def build_simulator(args):
         renderer, client,
         rec_accept_utility=args.rec_accept_utility,
         persona_top_k=args.persona_top_k,
+        cache_persona=getattr(args, 'persona_cache', True),
+        verbose=getattr(args, 'persona_verbose', True),
     )
 
 
@@ -113,6 +115,8 @@ def main():
     parser.add_argument('--rec_accept_utility', type=int, default=7, help='min utility (0..10) for the persona to accept an item')
     parser.add_argument('--persona_eval_size', type=int, default=30, help='cap on number of test tuples (controls LLM cost)')
     parser.add_argument('--persona_verbose_num', type=int, default=5, help='print persona + utterances for the first N tuples')
+    parser.add_argument('--persona_cache', action='store_false', help='cache built personas by (user, p0) to skip redundant LLM calls (default on)')
+    parser.add_argument('--persona_verbose', action='store_false', help='run the 2nd "utterance" LLM call + per-turn prints (default on; turn off to speed up)')
     add_wandb_args(parser)
     args = parser.parse_args()
 
