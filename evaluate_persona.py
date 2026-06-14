@@ -39,7 +39,7 @@ FeatureDict = {
 
 def build_simulator(args):
     renderer = get_renderer(args.data_name, DATA_DIR[args.data_name])
-    client = OpenAIJSONClient(model=args.llm_model)
+    client = OpenAIJSONClient(model=args.llm_model, reasoning_effort='minimal')
     return LLMPersonaSimulator(
         renderer, client,
         rec_accept_utility=args.rec_accept_utility,

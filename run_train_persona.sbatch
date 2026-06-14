@@ -26,8 +26,8 @@ python -c "import torch; print('torch.cuda.is_available:', torch.cuda.is_availab
 # limit -> reaches ~epoch 126-130. save_num=5 -> checkpoints at 105,110,...,125
 # (baseline epoch-100.tar untouched). eval every 5 epochs over 10 test tuples.
 python train_persona.py --data_name YELP_STAR --gpu 0 \
-    --load_rl_epoch 100 --max_steps 130 \
-    --sample_times 10 --num_rollouts 5 \
+    --load_rl_epoch 100 --max_steps 150 \
+    --sample_times 20 --num_rollouts 5 \
     --eval_num 5 --save_num 5 \
     --llm_model gpt-5-nano --persona_eval_size 10 \
     --wandb --wandb_run_name persona_train
