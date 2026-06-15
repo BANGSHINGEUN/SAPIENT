@@ -39,7 +39,8 @@ FeatureDict = {
 
 def build_simulator(args):
     renderer = get_renderer(args.data_name, DATA_DIR[args.data_name])
-    client = OpenAIJSONClient(model=args.llm_model, reasoning_effort='minimal')
+    client = OpenAIJSONClient(model=args.llm_model, reasoning_effort='minimal',
+                              cache_decisions=getattr(args, 'cache_decisions', False))
     return LLMPersonaSimulator(
         renderer, client,
         rec_accept_utility=args.rec_accept_utility,
@@ -132,6 +133,8 @@ def main():
     parser.add_argument('--test_user_frac', type=float, default=0.2, help='fraction of users held out for evaluation (only used to create the split if missing)')
     parser.add_argument('--split_seed', type=int, default=0, help='seed for the deterministic user split')
     parser.add_argument('--load_filename', type=str, default=None, help='checkpoint filename to load (default: train-data-{data}); e.g. train-data-YELP_STAR-persona')
+    parser.add_argument('--deadend_penalty', type=float, default=None, help='reward for an empty-candidate (dead-end) end; default until_T(-0.3). Match the value used at train time.')
+    parser.add_argument('--cache_decisions', action='store_true', help='cache persona LLM answers by prompt (deterministic persona per conversation; skips duplicate API calls)')
     add_wandb_args(parser)
     args = parser.parse_args()
 

@@ -12,9 +12,12 @@ from RL.env_multi_choice_question import MultiChoiceRecommendEnv
 
 
 class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
-    def __init__(self, *args, user_sim=None, allowed_users=None, **kwargs):
+    def __init__(self, *args, user_sim=None, allowed_users=None, deadend_penalty=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.user_sim = user_sim
+        # reward given when an episode ends because the candidate pool ran empty
+        # (dead end). None -> use the default reward_dict (until_T / cand_none).
+        self.deadend_penalty = deadend_penalty
         self.allowed_users = set(int(u) for u in allowed_users) if allowed_users is not None else None
         if self.allowed_users is not None:
             self._restrict_to_allowed_users()
@@ -126,7 +129,8 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
 
         if self.cand_items == []:
             done = 1
-            reward = self.reward_dict['cand_none']
+            reward = (self.deadend_penalty if self.deadend_penalty is not None
+                      else self.reward_dict['cand_none'])
             self.deadend_end = True  # pool emptied via feature rejections
         return reward, done, acc_rej
 
@@ -233,7 +237,8 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
                 # recommendation failure, equivalent to running out of turns, so it
                 # gets the SAME penalty as max_turn (until_T) — not a single small
                 # rec_fail — and ends the episode.
-                reward = self.reward_dict['until_T']
+                reward = (self.deadend_penalty if self.deadend_penalty is not None
+                          else self.reward_dict['until_T'])
                 self.conver_his[self.cur_conver_step] = self.history_dict['until_T']
                 done = 1
                 self.deadend_end = True  # pool emptied via recommendation rejections

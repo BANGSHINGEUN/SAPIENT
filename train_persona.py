@@ -57,7 +57,8 @@ def train_persona(args, kg, dataset, load_filename, save_filename, user_sim,
         kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
         cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num,
         mode='train', entropy_way=args.entropy_method, fm_epoch=args.fm_epoch,
-        user_sim=user_sim, allowed_users=train_users)
+        user_sim=user_sim, allowed_users=train_users,
+        deadend_penalty=args.deadend_penalty)
     set_random_seed(args.seed)
     G = get_graph(env.user_length, env.item_length, env.feature_length, args.data_name)
     memory = ReplayMemoryPER(args.memory_size)
@@ -326,6 +327,8 @@ def main():
     # --- user-disjoint split ---
     parser.add_argument('--test_user_frac', type=float, default=0.2, help='fraction of users held out for persona evaluation')
     parser.add_argument('--split_seed', type=int, default=0, help='seed for the deterministic user split')
+    parser.add_argument('--deadend_penalty', type=float, default=None, help='reward when an episode ends with an empty candidate pool (dead end); default uses until_T(-0.3)')
+    parser.add_argument('--cache_decisions', action='store_true', help='cache persona LLM answers by prompt -> deterministic user per (persona, conversation) so MCTS rollouts get stable rewards (and skip duplicate API calls)')
     add_wandb_args(parser)
     args = parser.parse_args()
     # Under SLURM (--gres=gpu:N) the scheduler already sets CUDA_VISIBLE_DEVICES to

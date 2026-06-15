@@ -46,6 +46,7 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
         cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num,
         mode='test', entropy_way=args.entropy_method, fm_epoch=args.fm_epoch,
         user_sim=user_sim, allowed_users=allowed_users,
+        deadend_penalty=getattr(args, 'deadend_penalty', None),
     )
     set_random_seed(args.seed)
     start = time.time()
