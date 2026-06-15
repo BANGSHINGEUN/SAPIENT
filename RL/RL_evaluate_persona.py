@@ -57,6 +57,7 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
     print('Persona evaluation over {} test tuples'.format(user_size))
 
     SR5 = SR10 = SR15 = AvgT = Rank = total_reward = 0
+    deadend_ends = 0   # episodes that ended because the candidate pool ran empty
     verbose_n = getattr(args, 'persona_verbose_num', 5)
 
     # Tee verbose output to console + a log file; suppress detail past verbose_n.
@@ -116,6 +117,8 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
                                  + (1 / math.log(t + 2, 2) - 1 / math.log(t + 3, 2)) / math.log(done + 1, 2))
                     total_reward += epi_reward
                     AvgT += t + 1
+                    if getattr(test_env, 'deadend_end', False):
+                        deadend_ends += 1
                     break
             sys.stdout = tee
 
@@ -140,6 +143,7 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
             'persona/item_disagreement_rate': m['rec_disagree'] / rec_total,
             'persona/nontarget_accept_rate': m['nontarget_accept'] / accept_total,
             'persona/target_reject_rate': m['target_reject'] / target_present,
+            'persona/deadend_rate': deadend_ends / n,
             'persona/eval_size': user_size,
         }
 

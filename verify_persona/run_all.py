@@ -39,6 +39,7 @@ def main():
         ("check_2 data/renderer", "check_2_data_renderer", {}),
         ("check_3 persona/simulator", "check_3_persona_simulator", {}),
         ("check_4 env rollout", "check_4_env_rollout", {}),
+        ("check_6 dead-end + last-turn", "check_6_deadend_lastturn", {}),
     ]
     if args.live:
         tiers.append(("check_5 live LLM", "check_5_llm_live",

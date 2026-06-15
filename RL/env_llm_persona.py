@@ -19,6 +19,9 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
         if self.allowed_users is not None:
             self._restrict_to_allowed_users()
         self.user_neutral_feature = []
+        # set True for an episode that ends because the candidate pool ran empty
+        # (a "dead end" — distinct from max_turn, though both now give until_T).
+        self.deadend_end = False
         # cumulative Rule-vs-LLM divergence metrics across the whole eval run
         self.metrics = {
             "feature_total": 0,
@@ -57,6 +60,7 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
     # -- episode lifecycle: build persona right after the parent reset --
     def _after_reset(self):
         self.user_neutral_feature = []
+        self.deadend_end = False  # per-episode: did the candidate pool run empty?
         if self.user_sim is not None and self.user_acc_feature:
             p0 = self.user_acc_feature[0]
             self.user_sim.ensure_persona(self.kg, self.user_id, p0)
@@ -123,6 +127,7 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
         if self.cand_items == []:
             done = 1
             reward = self.reward_dict['cand_none']
+            self.deadend_end = True  # pool emptied via feature rejections
         return reward, done, acc_rej
 
     # -- candidate prune follows accepted features, not groundtruth -----
@@ -208,13 +213,32 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
         else:
             reward = self.reward_dict['rec_fail']
             self.conver_his[self.cur_conver_step] = self.history_dict['rec_fail']
-            if len(self.cand_items) > self.rec_num:
-                for item in recom_items:
+            # ALWAYS drop the rejected items (no `len > rec_num` guard). The parent
+            # guard relies on the oracle invariant "target is always in cand_items"
+            # so a small pool is bound to succeed; the persona prunes by its own
+            # accepted features and can prune the target out, so a collapsed pool
+            # keeps failing. Without removal the agent re-recommends the SAME dead
+            # item every turn until max_turn -> floods the replay buffer with ~10
+            # near-identical (collapsed-state, recommend, -0.1) transitions, biasing
+            # training. Remove + end the episode when nothing is left.
+            for item in recom_items:
+                if item in self.item_feature_pair:
                     del self.item_feature_pair[item]
+                if item in self.cand_items:
                     idx = self.cand_items.index(item)
                     self.cand_items.pop(idx)
                     self.cand_item_score.pop(idx)
-            done = 0
+            if len(self.cand_items) == 0:
+                # Dead end: no items left to recommend. This is a *final*
+                # recommendation failure, equivalent to running out of turns, so it
+                # gets the SAME penalty as max_turn (until_T) — not a single small
+                # rec_fail — and ends the episode.
+                reward = self.reward_dict['until_T']
+                self.conver_his[self.cur_conver_step] = self.history_dict['until_T']
+                done = 1
+                self.deadend_end = True  # pool emptied via recommendation rejections
+            else:
+                done = 0
         return reward, done
 
     # -- step copied verbatim from parent; ONLY the large-feature gate --
@@ -333,4 +357,12 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
             [self.reachable_feature.insert(0, v) for v in max_fea_id[::-1]]
 
         self.cur_conver_step += 1
+        # On a terminal step both the train and eval loops discard next_state
+        # (`if done: next_state = None`), so its value is unused. _get_state() builds
+        # a sparse item-feature graph that crashes when cand_items is empty (no edges
+        # -> empty index tensor) — which now happens when the dead-end fix above
+        # empties the pool. Skip it on terminal steps; _get_cand()/_get_action_space()
+        # are safe on empty lists. (No training-data change: done already => None.)
+        if done:
+            return None, self._get_cand(), self._get_action_space(), reward, done
         return self._get_state(), self._get_cand(), self._get_action_space(), reward, done

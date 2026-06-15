@@ -70,11 +70,22 @@ def evaluate(args, kg, dataset, filename, user_sim, wandb_run=None):
     agent = Agent(device=args.device, memory=memory, state_size=args.hidden,
                   action_size=embed.size(1), hidden_size=args.hidden, gcn_net=gcn_net,
                   learning_rate=args.learning_rate, l2_norm=args.l2_norm, PADDING_ID=embed.size(0) - 1)
-    print('Loading rl model from epoch {}'.format(args.load_rl_epoch))
+    print('Loading rl model from epoch {} (filename={})'.format(args.load_rl_epoch, filename))
     agent.load_model(data_name=args.data_name, filename=filename, epoch_user=args.load_rl_epoch)
 
+    # Restrict evaluation to the held-out test users so a persona seen in training
+    # is never evaluated (no leakage). Off by default -> original full-test behaviour.
+    allowed_users = None
+    if getattr(args, 'user_split', False):
+        from persona_user_split import load_or_make_user_split
+        _, test_users = load_or_make_user_split(
+            args.data_name, test_frac=args.test_user_frac, seed=args.split_seed)
+        allowed_users = test_users
+        print('[user_split] evaluating on {} held-out test users only'.format(len(test_users)))
+
     dqn_evaluate_persona(args, kg, dataset, agent, filename, 0, user_sim,
-                         wandb_run=wandb_run, wandb_step=args.load_rl_epoch)
+                         wandb_run=wandb_run, wandb_step=args.load_rl_epoch,
+                         allowed_users=allowed_users)
 
 
 def main():
@@ -116,6 +127,11 @@ def main():
     parser.add_argument('--persona_verbose_num', type=int, default=5, help='print persona + utterances for the first N tuples')
     parser.add_argument('--persona_cache', action='store_false', help='cache built personas by (user, p0) to skip redundant LLM calls (default on)')
     parser.add_argument('--persona_verbose', action='store_false', help='run the 2nd "utterance" LLM call + per-turn prints (default on; turn off to speed up)')
+    # --- evaluate ONLY on the held-out test users (no train/eval persona leakage) ---
+    parser.add_argument('--user_split', action='store_true', help='restrict evaluation to the held-out test users (persona_user_split.json)')
+    parser.add_argument('--test_user_frac', type=float, default=0.2, help='fraction of users held out for evaluation (only used to create the split if missing)')
+    parser.add_argument('--split_seed', type=int, default=0, help='seed for the deterministic user split')
+    parser.add_argument('--load_filename', type=str, default=None, help='checkpoint filename to load (default: train-data-{data}); e.g. train-data-YELP_STAR-persona')
     add_wandb_args(parser)
     args = parser.parse_args()
 
@@ -138,7 +154,7 @@ def main():
     feature_length = len(kg.G[FeatureDict[args.data_name]].keys())
     args.attr_num = feature_length
     dataset = load_dataset(args.data_name)
-    filename = 'train-data-{}'.format(args.data_name)
+    filename = args.load_filename or 'train-data-{}'.format(args.data_name)
 
     user_sim = build_simulator(args)
     wandb_run = init_wandb(args, job_type='evaluate_persona')

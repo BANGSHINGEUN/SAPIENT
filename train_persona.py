@@ -85,6 +85,7 @@ def train_persona(args, kg, dataset, load_filename, save_filename, user_sim,
         policy_optimizer_updates = 0
         ask_actions = 0
         recommend_actions = 0
+        deadend_ends = 0   # episodes that ended because the candidate pool ran empty
         root = Node()
         root.is_root = True
         for i_episode in tqdm(range(args.sample_times), desc='sampling'):
@@ -196,6 +197,8 @@ def train_persona(args, kg, dataset, load_filename, save_filename, user_sim,
                         Rank += 0
                     AvgT += t+1
                     total_reward += epi_reward
+                    if getattr(env, 'deadend_end', False):
+                        deadend_ends += 1
                     buffer[i_episode % args.num_rollouts][1] = t+1
                     buffer[i_episode % args.num_rollouts][2] = epi_reward
                     break
@@ -244,7 +247,8 @@ def train_persona(args, kg, dataset, load_filename, save_filename, user_sim,
             'train/ask_ratio': ask_ratio,
             'train/recommend_ratio': recommend_ratio,
             'train/q_optimizer_updates': q_optimizer_updates,
-            'train/policy_optimizer_updates': policy_optimizer_updates
+            'train/policy_optimizer_updates': policy_optimizer_updates,
+            'train/deadend_ratio': deadend_ends / args.sample_times,
         }, step=train_step)
 
         if train_step % args.eval_num == 0:
