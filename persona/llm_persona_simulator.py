@@ -11,6 +11,15 @@ import json
 
 from .persona_builder import build_persona_card
 
+
+def _coerce_int(x):
+    """Best-effort int() for an LLM-supplied id. Returns None on junk (e.g. a
+    malformed JSON fragment) so one bad feedback entry can't crash the episode."""
+    try:
+        return int(x)
+    except (TypeError, ValueError):
+        return None
+
 _SEPARATING = (
     "You are not an oracle for any hidden target item. Answer only from the "
     "private persona and the conversation so far. Do not accept a feature only "
@@ -52,7 +61,7 @@ SUMMARY_SYSTEM = (
 
 class LLMPersonaSimulator:
     def __init__(self, renderer, client, rec_accept_utility=7, persona_top_k=8,
-                 cache_persona=True, verbose=True):
+                 cache_persona=True, verbose=True, cache_decisions=False):
         self.renderer = renderer
         self.client = client
         self.rec_accept_utility = rec_accept_utility
@@ -62,6 +71,14 @@ class LLMPersonaSimulator:
         # every reset (same user is reset num_rollouts times during training).
         self.cache_persona = cache_persona
         self._persona_cache = {}
+        # context-free per-(user_id, feature/item id) decision cache. Makes the
+        # persona a DETERMINISTIC function of (persona, id) independent of the
+        # conversation history -> an MCTS user's rollouts on the same path get the
+        # same reward (clean tree/ranking signal) and duplicate (user,id) judgements
+        # skip the API call. Only the uncached ids are sent, in one batched call.
+        self.cache_decisions = cache_decisions
+        self._ask_cache = {}
+        self._rec_cache = {}
         # verbose=False (training) skips the cosmetic 2nd "utterance" LLM call
         # and per-turn prints; the accept/reject decisions are unaffected.
         self.verbose = verbose
@@ -129,26 +146,58 @@ class LLMPersonaSimulator:
                 return u.strip()
         return fallback
 
+    def _decide(self, ids, cache, system_prompt, build_prompt, feedback_key):
+        """Return ``{int(id): feedback_dict}`` for the given feature/item ids.
+
+        cache_decisions=False: one LLM call with the full conversation context
+        (original behaviour). cache_decisions=True: per-(user_id, id) cache that is
+        independent of conversation history; only the uncached ids are sent, in a
+        single batched call, and each id's answer is memoised (None if the model
+        omitted it -> treated as uncertain) so it is never re-queried.
+        """
+        def parse(out):
+            d = {}
+            if isinstance(out, dict):
+                for fb in out.get(feedback_key, []) or []:
+                    if isinstance(fb, dict) and "id" in fb:
+                        i = _coerce_int(fb["id"])
+                        if i is not None:
+                            d[i] = fb
+            return d
+
+        if not self.cache_decisions:
+            return parse(self.client.complete_json(system_prompt, build_prompt(ids, True)))
+
+        uid = int(self.persona.get("user_id", -1)) if isinstance(self.persona, dict) else -1
+        missing = [i for i in ids if (uid, int(i)) not in cache]
+        if missing:
+            got = parse(self.client.complete_json(system_prompt, build_prompt(missing, False)))
+            for i in missing:
+                cache[(uid, int(i))] = got.get(int(i))  # None -> uncertain, not re-queried
+        return {int(i): cache[(uid, int(i))] for i in ids if cache.get((uid, int(i))) is not None}
+
     # -- feature questions --------------------------------------------
     def respond_ask(self, asked_feature_ids):
         cards = [self.renderer.feature_card(f) for f in asked_feature_ids]
-        user_prompt = (
-            f"Private persona:\n{self._persona_text()}\n\n"
-            f"{self._strictness_text()}\n\n"
-            f"Conversation so far:\n{self._history_text()}\n\n"
-            f"The recommender asks whether you like any of these features:\n"
-            f"{json.dumps(cards, ensure_ascii=False)}\n\n"
-            "Return JSON: {\"feature_feedback\": "
-            "[{\"id\": int, \"stance\": \"accept\"|\"reject\"|\"uncertain\", "
-            "\"score\": -2|-1|0|1|2, \"reason\": string}]}. Each reason must be one "
-            "sentence justifying that feature's own stance."
-        )
-        out = self.client.complete_json(ASK_SYSTEM, user_prompt)
-        accepted, rejected, uncertain, by_id = [], [], [], {}
-        if isinstance(out, dict):
-            for fb in out.get("feature_feedback", []) or []:
-                if isinstance(fb, dict) and "id" in fb:
-                    by_id[int(fb["id"])] = fb
+
+        def build_prompt(fids, with_history):
+            c = [self.renderer.feature_card(f) for f in fids]
+            hist = f"Conversation so far:\n{self._history_text()}\n\n" if with_history else ""
+            return (
+                f"Private persona:\n{self._persona_text()}\n\n"
+                f"{self._strictness_text()}\n\n"
+                f"{hist}"
+                f"The recommender asks whether you like any of these features:\n"
+                f"{json.dumps(c, ensure_ascii=False)}\n\n"
+                "Return JSON: {\"feature_feedback\": "
+                "[{\"id\": int, \"stance\": \"accept\"|\"reject\"|\"uncertain\", "
+                "\"score\": -2|-1|0|1|2, \"reason\": string}]}. Each reason must be one "
+                "sentence justifying that feature's own stance."
+            )
+
+        by_id = self._decide(asked_feature_ids, self._ask_cache, ASK_SYSTEM,
+                             build_prompt, "feature_feedback")
+        accepted, rejected, uncertain = [], [], []
         for fid in asked_feature_ids:
             fb = by_id.get(int(fid))
             score = fb.get("score") if isinstance(fb, dict) else None
@@ -214,23 +263,23 @@ class LLMPersonaSimulator:
     # -- recommendations ----------------------------------------------
     def respond_rec(self, item_ids):
         cards = [self.renderer.item_card(i) for i in item_ids]
-        user_prompt = (
-            f"Private persona:\n{self._persona_text()}\n\n"
-            f"{self._strictness_text()}\n\n"
-            f"Conversation so far:\n{self._history_text()}\n\n"
-            f"The recommender recommends these items:\n"
-            f"{json.dumps(cards, ensure_ascii=False)}\n\n"
-            "Return JSON: {\"item_feedback\": "
-            "[{\"id\": int, \"decision\": \"accept\"|\"reject\", \"utility\": int, "
-            "\"reason\": string}]}. Each reason must be one sentence justifying that "
-            "item's own decision."
-        )
-        out = self.client.complete_json(REC_SYSTEM, user_prompt)
-        by_id = {}
-        if isinstance(out, dict):
-            for fb in out.get("item_feedback", []) or []:
-                if isinstance(fb, dict) and "id" in fb:
-                    by_id[int(fb["id"])] = fb
+
+        def build_prompt(iids, with_history):
+            c = [self.renderer.item_card(i) for i in iids]
+            hist = f"Conversation so far:\n{self._history_text()}\n\n" if with_history else ""
+            return (
+                f"Private persona:\n{self._persona_text()}\n\n"
+                f"{self._strictness_text()}\n\n"
+                f"{hist}"
+                f"The recommender recommends these items:\n"
+                f"{json.dumps(c, ensure_ascii=False)}\n\n"
+                "Return JSON: {\"item_feedback\": "
+                "[{\"id\": int, \"decision\": \"accept\"|\"reject\", \"utility\": int, "
+                "\"reason\": string}]}. Each reason must be one sentence justifying that "
+                "item's own decision."
+            )
+
+        by_id = self._decide(item_ids, self._rec_cache, REC_SYSTEM, build_prompt, "item_feedback")
         # accept = decision==accept AND utility >= threshold; keep top-utility one
         candidates = []
         for iid in item_ids:

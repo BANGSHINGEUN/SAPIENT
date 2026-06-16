@@ -40,14 +40,27 @@ class _Tee:
 
 
 def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim,
-                         wandb_run=None, wandb_step=None, allowed_users=None):
-    test_env = LLMPersonaRecommendEnv(
-        kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
-        cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num,
-        mode='test', entropy_way=args.entropy_method, fm_epoch=args.fm_epoch,
-        user_sim=user_sim, allowed_users=allowed_users,
-        deadend_penalty=getattr(args, 'deadend_penalty', None),
-    )
+                         wandb_run=None, wandb_step=None, allowed_users=None,
+                         test_env=None):
+    # When ``test_env`` is provided (fair multi-checkpoint comparison), reuse the
+    # SAME env so every checkpoint sees the IDENTICAL tuple order and shares the
+    # persona/decision caches on ``user_sim``. Otherwise build a fresh env (the
+    # original single-checkpoint behaviour is unchanged).
+    if test_env is None:
+        test_env = LLMPersonaRecommendEnv(
+            kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
+            cand_num=args.cand_num, cand_item_num=args.cand_item_num, attr_num=args.attr_num,
+            mode='test', entropy_way=args.entropy_method, fm_epoch=args.fm_epoch,
+            user_sim=user_sim, allowed_users=allowed_users,
+            deadend_penalty=getattr(args, 'deadend_penalty', None),
+        )
+    else:
+        # rewind the tuple cursor and clear per-run accumulators so this
+        # checkpoint's metrics are clean (caches on user_sim are intentionally kept)
+        test_env.test_num = 0
+        for k in test_env.metrics:
+            test_env.metrics[k] = 0
+        test_env.deadend_end = False
     set_random_seed(args.seed)
     start = time.time()
 
@@ -147,6 +160,10 @@ def dqn_evaluate_persona(args, kg, dataset, agent, filename, i_episode, user_sim
             'persona/deadend_rate': deadend_ends / n,
             'persona/eval_size': user_size,
         }
+        # expose the full metric dict on the env so callers that only unpack the
+        # 5-tuple return (e.g. the multi-checkpoint comparison) can still read
+        # extras like deadend_rate / reward without changing the return signature.
+        test_env.last_metrics = metrics
 
         sys.stdout = tee
         print('\n========== PERSONA EVALUATION ==========')

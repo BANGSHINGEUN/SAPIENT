@@ -39,20 +39,25 @@ FeatureDict = {
 
 def build_simulator(args):
     renderer = get_renderer(args.data_name, DATA_DIR[args.data_name])
-    client = OpenAIJSONClient(model=args.llm_model, reasoning_effort='minimal',
-                              cache_decisions=getattr(args, 'cache_decisions', False))
+    client = OpenAIJSONClient(model=args.llm_model, reasoning_effort='minimal')
     return LLMPersonaSimulator(
         renderer, client,
         rec_accept_utility=args.rec_accept_utility,
         persona_top_k=args.persona_top_k,
         cache_persona=getattr(args, 'persona_cache', True),
         verbose=getattr(args, 'persona_verbose', True),
+        cache_decisions=getattr(args, 'cache_decisions', False),
     )
 
 
-def evaluate(args, kg, dataset, filename, user_sim, wandb_run=None):
-    # Build the agent exactly as the baseline does (reuse a baseline env just to
-    # size the graph/embeddings); the rollout itself runs in the persona env.
+def build_agent(args, kg, dataset):
+    """Build the agent scaffold (GCN + nets) without loading any checkpoint.
+
+    Reuses a baseline test env only to size the graph/embeddings; the rollout
+    itself runs in the persona env. Weights are loaded by the caller via
+    ``agent.load_model(...)`` so one scaffold can serve multiple checkpoints
+    (used by the fair multi-checkpoint comparison).
+    """
     from RL.env_multi_choice_question import MultiChoiceRecommendEnv
     base_env = MultiChoiceRecommendEnv(
         kg, dataset, args.data_name, args.embed, seed=args.seed, max_turn=args.max_turn,
@@ -71,6 +76,11 @@ def evaluate(args, kg, dataset, filename, user_sim, wandb_run=None):
     agent = Agent(device=args.device, memory=memory, state_size=args.hidden,
                   action_size=embed.size(1), hidden_size=args.hidden, gcn_net=gcn_net,
                   learning_rate=args.learning_rate, l2_norm=args.l2_norm, PADDING_ID=embed.size(0) - 1)
+    return agent
+
+
+def evaluate(args, kg, dataset, filename, user_sim, wandb_run=None):
+    agent = build_agent(args, kg, dataset)
     print('Loading rl model from epoch {} (filename={})'.format(args.load_rl_epoch, filename))
     agent.load_model(data_name=args.data_name, filename=filename, epoch_user=args.load_rl_epoch)
 
@@ -89,7 +99,7 @@ def evaluate(args, kg, dataset, filename, user_sim, wandb_run=None):
                          allowed_users=allowed_users)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument('--load_rl_epoch', type=int, default=10, help='the epoch of loading RL model')
     parser.add_argument('--seed', '-seed', type=int, default=1, help='random seed.')
@@ -136,8 +146,14 @@ def main():
     parser.add_argument('--deadend_penalty', type=float, default=None, help='reward for an empty-candidate (dead-end) end; default until_T(-0.3). Match the value used at train time.')
     parser.add_argument('--cache_decisions', action='store_true', help='cache persona LLM answers by prompt (deterministic persona per conversation; skips duplicate API calls)')
     add_wandb_args(parser)
-    args = parser.parse_args()
+    return parser
 
+
+def prepare_kg(args):
+    """Resolve device + load kg/dataset, attaching per-user 'acc' feature sets.
+
+    Shared by the single-checkpoint eval and the multi-checkpoint comparison.
+    """
     # Under SLURM the scheduler already sets CUDA_VISIBLE_DEVICES to the allocated
     # GPU; overriding with --gpu can point CUDA outside our cgroup. Only honor
     # --gpu when not launched by SLURM.
@@ -157,6 +173,13 @@ def main():
     feature_length = len(kg.G[FeatureDict[args.data_name]].keys())
     args.attr_num = feature_length
     dataset = load_dataset(args.data_name)
+    return kg, dataset
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    kg, dataset = prepare_kg(args)
     filename = args.load_filename or 'train-data-{}'.format(args.data_name)
 
     user_sim = build_simulator(args)

@@ -12,12 +12,20 @@ from RL.env_multi_choice_question import MultiChoiceRecommendEnv
 
 
 class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
-    def __init__(self, *args, user_sim=None, allowed_users=None, deadend_penalty=None, **kwargs):
+    def __init__(self, *args, user_sim=None, allowed_users=None, deadend_penalty=None,
+                 deterministic_reset=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.user_sim = user_sim
         # reward given when an episode ends because the candidate pool ran empty
         # (dead end). None -> use the default reward_dict (until_T / cand_none).
         self.deadend_penalty = deadend_penalty
+        # When True (test mode), re-seed the global RNG from (user_id, target) right
+        # before each reset so the prefer-feature p0 (= random.choice(attrs)) and the
+        # initial candidate sampling are a deterministic function of the tuple,
+        # independent of how many random draws previous (policy-dependent) episodes
+        # consumed. This makes the persona (cached by (user_id, p0)) IDENTICAL across
+        # checkpoints in the fair multi-checkpoint comparison.
+        self.deterministic_reset = deterministic_reset
         self.allowed_users = set(int(u) for u in allowed_users) if allowed_users is not None else None
         if self.allowed_users is not None:
             self._restrict_to_allowed_users()
@@ -70,9 +78,34 @@ class LLMPersonaRecommendEnv(MultiChoiceRecommendEnv):
 
     def reset(self, embed=None):
         self.user_neutral_feature = []  # cleared *before* parent calls overrides
+        self._maybe_seed_for_tuple()
         out = super().reset(embed)
         self._after_reset()
         return out
+
+    def _maybe_seed_for_tuple(self):
+        """Deterministically seed the RNG from the next test tuple's (user, target).
+
+        Only active when ``deterministic_reset`` is on and we are in test mode with
+        a tuple cursor. The parent ``reset()`` reads ``ui_array[self.test_num]``, so
+        we peek the same row here and seed before it draws ``random.choice(attrs)``.
+        """
+        if not self.deterministic_reset or self.mode != 'test':
+            return
+        if getattr(self, 'ui_array', None) is None or self.test_num >= len(self.ui_array):
+            return
+        import random
+        import numpy as np
+        row = self.ui_array[self.test_num]
+        user_id = int(row[0])
+        target = row[1]
+        try:
+            tsum = sum(int(t) for t in target)
+        except TypeError:
+            tsum = int(target)
+        s = (user_id * 1000003 + tsum) % (2 ** 31)
+        random.seed(s)
+        np.random.seed(s)
 
     def reset_by_user_id_and_state(self, user_id, acc_feature, current_target_item, embed=None):
         self.user_neutral_feature = []
